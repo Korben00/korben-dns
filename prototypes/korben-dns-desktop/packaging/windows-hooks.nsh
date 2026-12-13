@@ -36,9 +36,12 @@
   ${EndIf}
 !macroend
 Var KorbenUpgradeMode
+!define KORBEN_STATE_SCRIPT "${__FILEDIR__}/windows-previous-state.ps1"
 !macro NSIS_HOOK_PREINSTALL
   StrCpy $KorbenUpgradeMode ""
-  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "try { $$ErrorActionPreference = 'Stop'; $$dirPath = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'KorbenDNS'; $$svc = Get-Service -Name 'KorbenDNS' -ErrorAction SilentlyContinue; if (!(Test-Path -LiteralPath $$dirPath)) { exit 0 }; $$dir = Get-Item -LiteralPath $$dirPath -Force; if (!($$dir.Attributes -band [IO.FileAttributes]::Directory) -or ($$dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { if ($$svc) { exit 1 }; exit 0 }; try { $$acl = Get-Acl -LiteralPath $$dir.FullName; $$owner = $$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { if ($$svc) { exit 1 }; exit 0 }; if (($$owner -ne 'S-1-5-18' -and $$owner -ne 'S-1-5-32-544') -or !$$acl.AreAccessRulesProtected) { if ($$svc) { exit 1 }; exit 0 }; $$instPath = Join-Path $$dir.FullName 'installation.json'; if (!(Test-Path -LiteralPath $$instPath)) { exit 0 }; $$inst = Get-Item -LiteralPath $$instPath -Force; if ($$inst.Attributes -band [IO.FileAttributes]::ReparsePoint) { if ($$svc) { exit 1 }; exit 0 }; $$file = Get-Item -LiteralPath (Join-Path $$dir.FullName 'preferences.json') -Force; if ($$file.Length -gt 65536 -or ($$file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { if ($$svc) { exit 1 }; exit 0 }; $$enabled = ([IO.File]::ReadAllText($$file.FullName) | ConvertFrom-Json).enabled; if ($$enabled -isnot [bool]) { if ($$svc) { exit 1 }; exit 0 }; if ($$enabled) { exit 10 }; exit 11 } catch { if ($$svc) { exit 1 }; exit 0 }"`
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\windows-previous-state.ps1 "${KORBEN_STATE_SCRIPT}"
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\windows-previous-state.ps1"'
   Pop $0
   Pop $1
   ${If} $0 == 10

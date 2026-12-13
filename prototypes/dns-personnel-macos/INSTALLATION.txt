@@ -1,4 +1,4 @@
-KORBEN DNS 0.8.20 — Apple Silicon / macOS 26.0+
+KORBEN DNS 0.8.21 — Apple Silicon / macOS 26.0+
 
 Code propre : PolyForm Noncommercial 1.0.0, usage non commercial.
 Unbound et les autres composants gardent leurs licences ; voir les notices de l’app.
