@@ -21,3 +21,7 @@ func isTransientAcceptError(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
+
+func transientAcceptErrorsForTest() []error {
+	return []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ECONNRESET}
+}

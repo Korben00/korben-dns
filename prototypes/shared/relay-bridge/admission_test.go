@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -373,7 +372,7 @@ func TestServeRetriesTransientAcceptErrors(t *testing.T) {
 	}
 	flaky := &flakyAcceptListener{
 		Listener: baseLn,
-		errors:   []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ECONNRESET},
+		errors:   transientAcceptErrorsForTest(),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

@@ -728,11 +728,11 @@ fn untrusted_quarantine_name(base_name: &str, attempt: usize) -> String {
     format!("{base_name}.untrusted-{}-{suffix}", now.as_secs())
 }
 
-fn rename_handle_aside(handle: HANDLE, new_name: &str) -> std::result::Result<(), u32> {
+fn rename_handle_aside(handle: HANDLE, target_path: &Path) -> std::result::Result<(), u32> {
     use windows_sys::Win32::Storage::FileSystem::{
         FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
     };
-    let name_units: Vec<u16> = new_name.encode_utf16().collect();
+    let name_units: Vec<u16> = target_path.to_string_lossy().encode_utf16().collect();
     let header_len = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let name_bytes = name_units.len() * 2;
     let total_len = header_len + name_bytes + 2;
@@ -818,7 +818,11 @@ pub fn claim_state_dir(path: &Path) -> Result<()> {
                     return Ok(());
                 }
                 let quarantine = untrusted_quarantine_name(base_name, attempt);
-                let renamed = rename_handle_aside(handle, &quarantine);
+                let quarantine_path = path
+                    .parent()
+                    .map(|p| p.join(&quarantine))
+                    .unwrap_or_else(|| std::path::PathBuf::from(&quarantine));
+                let renamed = rename_handle_aside(handle, &quarantine_path);
                 drop(owned);
                 match renamed {
                     Ok(()) => {}

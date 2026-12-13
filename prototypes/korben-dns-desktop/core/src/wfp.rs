@@ -264,6 +264,12 @@ mod platform {
     };
 
     const SDDL_REVISION_1: u32 = 1;
+    /// `NL_ADDRESS_TYPE::NlatUnspecified` (`0`): matches wildcard binds
+    /// (`0.0.0.0` and `::`) on `ALE_RESOURCE_ASSIGNMENT_V4/V6` without
+    /// matching loopback addresses such as `127.0.2.2` (Cloudflare WARP).
+    /// Note: Windows 11 does not set `FWP_CONDITION_FLAG_IS_WILDCARD_BIND`
+    /// on explicit port 53 wildcard binds (`FLAGS == 0x0`).
+    const NLAT_UNSPECIFIED: u8 = 0;
 
     fn to_guid(value: u128) -> GUID {
         GUID::from_u128(value)
@@ -622,12 +628,12 @@ mod platform {
             RuleKind::BlockWildcardNonService => {
                 sd_blob = non_service_sd.as_blob();
                 conditions.push(FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_FLAGS,
-                    matchType: FWP_MATCH_FLAGS_ALL_SET,
+                    fieldKey: FWPM_CONDITION_IP_LOCAL_ADDRESS_TYPE,
+                    matchType: FWP_MATCH_EQUAL,
                     conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: FWP_UINT32,
+                        r#type: FWP_UINT8,
                         Anonymous: FWP_CONDITION_VALUE0_0 {
-                            uint32: FWP_CONDITION_FLAG_IS_WILDCARD_BIND,
+                            uint8: NLAT_UNSPECIFIED,
                         },
                     },
                 });
@@ -802,11 +808,10 @@ mod platform {
                 RuleKind::BlockWildcardNonService => {
                     conditions.len() == 3
                         && conditions.iter().any(|c| {
-                            guid_eq(&c.fieldKey, &FWPM_CONDITION_FLAGS)
-                                && c.matchType == FWP_MATCH_FLAGS_ALL_SET
-                                && c.conditionValue.r#type == FWP_UINT32
-                                && unsafe { c.conditionValue.Anonymous.uint32 }
-                                    == FWP_CONDITION_FLAG_IS_WILDCARD_BIND
+                            guid_eq(&c.fieldKey, &FWPM_CONDITION_IP_LOCAL_ADDRESS_TYPE)
+                                && c.matchType == FWP_MATCH_EQUAL
+                                && c.conditionValue.r#type == FWP_UINT8
+                                && unsafe { c.conditionValue.Anonymous.uint8 } == NLAT_UNSPECIFIED
                         })
                         && conditions.iter().any(|c| {
                             guid_eq(&c.fieldKey, &FWPM_CONDITION_ALE_USER_ID)
