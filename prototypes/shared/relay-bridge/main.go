@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -22,19 +23,28 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/Korben00/korben-dns-relay/relay"
 )
 
 const (
-	requestTag    = "KDR2"
-	replyTag      = "KDS2"
-	nonceLen      = 12
-	requestHeader = 4 + nonceLen
-	replyHeader   = 4 + 2*nonceLen
-	maxRequest    = requestHeader + 1 + 16 + 1232 + 16
-	maxReply      = 65535 - replyHeader - 16
+	requestTag         = "KDR2"
+	replyTag           = "KDS2"
+	nonceLen           = 12
+	requestHeader      = 4 + nonceLen
+	replyHeader        = 4 + 2*nonceLen
+	maxRequest         = requestHeader + 1 + 16 + 1232 + 16
+	maxReply           = 65535 - replyHeader - 16
+	maxTrusted         = 128
+	maxPending         = 256
+	firstFrameTimeout  = 10 * time.Second
+	idleReadTimeout    = 30 * time.Second
+	bodyReadTimeout    = 2 * time.Second
+	writeTimeout       = 2 * time.Second
+	acceptRetryInitial = 5 * time.Millisecond
+	acceptRetryMax     = 1 * time.Second
 )
 
 type config struct {
@@ -131,72 +141,238 @@ func frameKey(key []byte, label string) (cipher.AEAD, error) {
 
 type queryFunc func(context.Context, netip.Addr, bool, []byte) ([]byte, error)
 
+type slotState uint8
+
+const (
+	statePending slotState = iota
+	stateTrusted
+	stateEvicted
+	stateClosed
+)
+
+type connSlot struct {
+	conn  net.Conn
+	elem  *list.Element
+	state slotState
+}
+
+// admission separates unauthenticated connections (bounded FIFO waiting room
+// with oldest-first RST eviction) from authenticated Unbound streams (protected
+// quota that unauthenticated traffic can never occupy or evict).
+type admission struct {
+	mu         sync.Mutex
+	maxPending int
+	maxTrusted int
+	pending    list.List
+	trusted    int
+}
+
+func newAdmission(pendingCap, trustedCap int) *admission {
+	if pendingCap < 0 {
+		pendingCap = 0
+	}
+	if trustedCap < 0 {
+		trustedCap = 0
+	}
+	return &admission{maxPending: pendingCap, maxTrusted: trustedCap}
+}
+
+func resetConn(conn net.Conn) {
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0)
+	}
+	_ = conn.Close()
+}
+
+func (a *admission) enter(conn net.Conn) *connSlot {
+	slot := &connSlot{conn: conn, state: statePending}
+	var evicted []net.Conn
+	a.mu.Lock()
+	slot.elem = a.pending.PushBack(slot)
+	for a.pending.Len() > a.maxPending && a.pending.Len() > 0 {
+		oldest := a.pending.Front()
+		victim := oldest.Value.(*connSlot)
+		a.pending.Remove(oldest)
+		victim.elem = nil
+		victim.state = stateEvicted
+		evicted = append(evicted, victim.conn)
+	}
+	a.mu.Unlock()
+	for _, c := range evicted {
+		resetConn(c)
+	}
+	return slot
+}
+
+func (a *admission) trust(slot *connSlot) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if slot.state != statePending || a.trusted >= a.maxTrusted {
+		return false
+	}
+	if slot.elem != nil {
+		a.pending.Remove(slot.elem)
+		slot.elem = nil
+	}
+	slot.state = stateTrusted
+	a.trusted++
+	return true
+}
+
+func (a *admission) leave(slot *connSlot) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch slot.state {
+	case statePending:
+		if slot.elem != nil {
+			a.pending.Remove(slot.elem)
+			slot.elem = nil
+		}
+		slot.state = stateClosed
+	case stateTrusted:
+		if a.trusted > 0 {
+			a.trusted--
+		}
+		slot.state = stateClosed
+	case stateEvicted:
+		slot.state = stateClosed
+	}
+}
+
 func serve(ctx context.Context, listener net.Listener, receive, send cipher.AEAD, query queryFunc) error {
-	active := make(chan struct{}, 64)
+	return serveWithLimits(ctx, listener, receive, send, query, maxPending, maxTrusted, firstFrameTimeout)
+}
+
+func serveWithLimits(
+	ctx context.Context,
+	listener net.Listener,
+	receive, send cipher.AEAD,
+	query queryFunc,
+	pendingCap, trustedCap int,
+	firstTimeout time.Duration,
+) error {
+	connCtx, cancelConns := context.WithCancel(ctx)
+	defer cancelConns()
+	adm := newAdmission(pendingCap, trustedCap)
+	var retryDelay time.Duration
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		conn, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
+			if isTransientAcceptError(err) {
+				if retryDelay == 0 {
+					retryDelay = acceptRetryInitial
+				} else {
+					retryDelay = min(retryDelay*2, acceptRetryMax)
+				}
+				timer := time.NewTimer(retryDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil
+				case <-timer.C:
+				}
+				continue
+			}
 			return err
 		}
-		select {
-		case active <- struct{}{}:
-			go func() {
-				defer func() { <-active }()
-				defer conn.Close()
-				runConn(ctx, conn, receive, send, query)
+		retryDelay = 0
+		slot := adm.enter(conn)
+		go func() {
+			trusted := false
+			// Close after releasing the quota slot so an immediate reconnect by
+			// Unbound does not race against the departing slot. Unauthenticated
+			// rejections close with RST (no TIME_WAIT accumulation).
+			defer func() {
+				if trusted {
+					_ = conn.Close()
+				} else {
+					resetConn(conn)
+				}
 			}()
-		default:
-			_ = conn.Close()
-		}
+			defer adm.leave(slot)
+			trusted = runConn(connCtx, adm, slot, receive, send, query, firstTimeout)
+		}()
 	}
 }
 
-func runConn(ctx context.Context, conn net.Conn, receive, send cipher.AEAD, query queryFunc) {
+func runConn(
+	ctx context.Context,
+	adm *admission,
+	slot *connSlot,
+	receive, send cipher.AEAD,
+	query queryFunc,
+	firstTimeout time.Duration,
+) bool {
+	conn := slot.conn
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	var prefix [2]byte
 	buf := make([]byte, maxRequest)
+	trusted := false
 	for ctx.Err() == nil {
-		if conn.SetReadDeadline(time.Now().Add(30*time.Second)) != nil {
-			return
+		if !trusted {
+			// One absolute deadline covers prefix + body of the initial frame.
+			if conn.SetReadDeadline(time.Now().Add(firstTimeout)) != nil {
+				return trusted
+			}
+		} else {
+			if conn.SetReadDeadline(time.Now().Add(idleReadTimeout)) != nil {
+				return trusted
+			}
 		}
 		if _, err := io.ReadFull(conn, prefix[:]); err != nil {
-			return
+			return trusted
 		}
 		n := int(binary.BigEndian.Uint16(prefix[:]))
 		if n < requestHeader+1+4+17+16 || n > maxRequest {
-			return
+			return trusted
 		}
-		if conn.SetReadDeadline(time.Now().Add(2*time.Second)) != nil {
-			return
+		if trusted {
+			if conn.SetReadDeadline(time.Now().Add(bodyReadTimeout)) != nil {
+				return trusted
+			}
 		}
 		if _, err := io.ReadFull(conn, buf[:n]); err != nil {
-			return
+			return trusted
 		}
-		reply, err := handle(ctx, buf[:n], receive, send, query)
+		ip, dns, err := authenticate(buf[:n], receive)
 		if err != nil {
-			return
+			return trusted
 		}
-		if conn.SetWriteDeadline(time.Now().Add(2*time.Second)) != nil {
-			return
+		if !trusted {
+			if !adm.trust(slot) {
+				return trusted
+			}
+			trusted = true
 		}
-		if n, err := conn.Write(reply); err != nil || n != len(reply) {
-			return
+		reply, err := answer(ctx, buf[4:requestHeader], ip, dns, send, query)
+		if err != nil {
+			return trusted
+		}
+		if conn.SetWriteDeadline(time.Now().Add(writeTimeout)) != nil {
+			return trusted
+		}
+		if written, err := conn.Write(reply); err != nil || written != len(reply) {
+			return trusted
 		}
 	}
+	return trusted
 }
 
-func handle(ctx context.Context, req []byte, receive, send cipher.AEAD, query queryFunc) ([]byte, error) {
+func authenticate(req []byte, receive cipher.AEAD) (netip.Addr, []byte, error) {
 	invalid := errors.New("invalid bridge frame")
 	if len(req) < requestHeader+1+4+17+16 || len(req) > maxRequest || string(req[:4]) != requestTag {
-		return nil, invalid
+		return netip.Addr{}, nil, invalid
 	}
 	p, err := receive.Open(nil, req[4:requestHeader], req[requestHeader:], req[:requestHeader])
 	if err != nil || len(p) < 1+4+17 {
-		return nil, invalid
+		return netip.Addr{}, nil, invalid
 	}
 	var ip netip.Addr
 	var off int
@@ -207,40 +383,52 @@ func handle(ctx context.Context, req []byte, receive, send cipher.AEAD, query qu
 	case 6:
 		off = 17
 		if len(p) < off+17 {
-			return nil, invalid
+			return netip.Addr{}, nil, invalid
 		}
 		ip = netip.AddrFrom16([16]byte(p[1:off]))
 	default:
-		return nil, invalid
+		return netip.Addr{}, nil, invalid
 	}
-	dns := p[off:]
+	return ip, p[off:], nil
+}
+
+func answer(ctx context.Context, reqNonce []byte, ip netip.Addr, dns []byte, send cipher.AEAD, query queryFunc) ([]byte, error) {
+	invalid := errors.New("invalid bridge frame")
 	call, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	answer, err := query(call, ip, false, dns)
+	replyDNS, err := query(call, ip, false, dns)
 	if err != nil {
 		return nil, err
 	}
-	if len(answer) < 17 {
+	if len(replyDNS) < 17 {
 		return nil, invalid
 	}
-	if answer[2]&2 != 0 {
-		answer, err = query(call, ip, true, dns)
+	if replyDNS[2]&2 != 0 {
+		replyDNS, err = query(call, ip, true, dns)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if len(answer) < 17 || len(answer) > maxReply {
+	if len(replyDNS) < 17 || len(replyDNS) > maxReply {
 		return nil, invalid
 	}
-	out := make([]byte, 2+replyHeader, 2+replyHeader+len(answer)+16)
+	out := make([]byte, 2+replyHeader, 2+replyHeader+len(replyDNS)+16)
 	copy(out[2:], replyTag)
 	if _, err := rand.Read(out[6 : 6+nonceLen]); err != nil {
 		return nil, err
 	}
-	copy(out[6+nonceLen:], req[4:requestHeader])
-	out = send.Seal(out, out[6:6+nonceLen], answer, out[2:2+replyHeader])
+	copy(out[6+nonceLen:], reqNonce)
+	out = send.Seal(out, out[6:6+nonceLen], replyDNS, out[2:2+replyHeader])
 	binary.BigEndian.PutUint16(out[:2], uint16(len(out)-2))
 	return out, nil
+}
+
+func handle(ctx context.Context, req []byte, receive, send cipher.AEAD, query queryFunc) ([]byte, error) {
+	ip, dns, err := authenticate(req, receive)
+	if err != nil {
+		return nil, err
+	}
+	return answer(ctx, req[4:requestHeader], ip, dns, send, query)
 }
 
 func main() {
