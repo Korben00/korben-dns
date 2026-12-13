@@ -4,7 +4,12 @@ use std::path::PathBuf;
 fn main() {
     if let Err(error) = execute() {
         eprintln!("{}", serde_json::json!({"error":error}));
-        std::process::exit(1);
+        let code = if error == korben_dns_core::STATE_ENTRY_BLOCKED {
+            korben_dns_core::STATE_ENTRY_BLOCKED_EXIT_CODE
+        } else {
+            1
+        };
+        std::process::exit(code);
     }
 }
 fn execute() -> Result<()> {
@@ -46,19 +51,59 @@ fn execute() -> Result<()> {
         }
         "remove-package" => {
             let state = service::base();
-            if state
-                .join("installation.json")
-                .try_exists()
-                .map_err(|error| error.to_string())?
+            #[cfg(windows)]
             {
-                service::uninstall(&service::settings()?.owner)?;
-            } else if state
-                .join("network.json")
-                .try_exists()
-                .map_err(|error| error.to_string())?
-                || !service::installation_missing()?
+                match os::windows::inspect_state_dir(&state) {
+                    os::windows::StateDirTrust::Missing => {
+                        if !service::installation_missing()? || os::windows::service_installed()? {
+                            return Err(
+                                "Repair the installation before removing its DNS settings".into(),
+                            );
+                        }
+                    }
+                    os::windows::StateDirTrust::Trusted => {
+                        if state
+                            .join("installation.json")
+                            .try_exists()
+                            .map_err(|error| error.to_string())?
+                        {
+                            service::uninstall(&service::trusted_settings()?.owner)?;
+                        } else if state
+                            .join("network.json")
+                            .try_exists()
+                            .map_err(|error| error.to_string())?
+                            || !service::installation_missing()?
+                            || os::windows::service_installed()?
+                        {
+                            return Err(
+                                "Repair the installation before removing its DNS settings".into(),
+                            );
+                        }
+                    }
+                    os::windows::StateDirTrust::Untrusted(_)
+                    | os::windows::StateDirTrust::Blocked(_) => {
+                        if !service::installation_missing()? || os::windows::service_installed()? {
+                            return Err(korben_dns_core::STATE_ENTRY_BLOCKED.into());
+                        }
+                    }
+                }
+            }
+            #[cfg(not(windows))]
             {
-                return Err("Repair the installation before removing its DNS settings".into());
+                if state
+                    .join("installation.json")
+                    .try_exists()
+                    .map_err(|error| error.to_string())?
+                {
+                    service::uninstall(&service::trusted_settings()?.owner)?;
+                } else if state
+                    .join("network.json")
+                    .try_exists()
+                    .map_err(|error| error.to_string())?
+                    || !service::installation_missing()?
+                {
+                    return Err("Repair the installation before removing its DNS settings".into());
+                }
             }
             serde_json::json!({"uninstalled":true})
         }
@@ -68,12 +113,53 @@ fn execute() -> Result<()> {
             } else {
                 None
             };
-            match service::settings() {
+            #[cfg(windows)]
+            {
+                match os::windows::inspect_state_dir(&service::base()) {
+                    os::windows::StateDirTrust::Missing => {
+                        if enabled.is_some() {
+                            return Err("Service state directory is missing".into());
+                        }
+                    }
+                    os::windows::StateDirTrust::Trusted => match service::trusted_settings() {
+                        Ok(settings) => {
+                            service::install_with_intent(&settings.owner, false, enabled)?
+                        }
+                        Err(error) if enabled.is_some() => return Err(error),
+                        Err(_) => (),
+                    },
+                    os::windows::StateDirTrust::Untrusted(_) => {
+                        if enabled.is_some() || os::windows::service_installed()? {
+                            return Err(korben_dns_core::STATE_ENTRY_BLOCKED.into());
+                        }
+                        os::windows::claim_state_dir(&service::base())?;
+                    }
+                    os::windows::StateDirTrust::Blocked(_) => {
+                        return Err(korben_dns_core::STATE_ENTRY_BLOCKED.into());
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            match service::trusted_settings() {
                 Ok(settings) => service::install_with_intent(&settings.owner, false, enabled)?,
                 Err(error) if enabled.is_some() => return Err(error),
                 Err(_) => (),
             }
             serde_json::json!({"upgraded":true})
+        }
+        "remove-wfp-filters" => {
+            #[cfg(windows)]
+            {
+                if !os::privileged() {
+                    return Err("Administrator authorization is required".into());
+                }
+                korben_dns_core::wfp::remove()?;
+                serde_json::json!({"removed":true})
+            }
+            #[cfg(not(windows))]
+            {
+                return Err("WFP filters are only supported on Windows".into());
+            }
         }
         "trust-system" => korben_dns_core::trust::system(true)?,
         "untrust-system" => korben_dns_core::trust::system(false)?,

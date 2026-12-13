@@ -38,7 +38,7 @@
 Var KorbenUpgradeMode
 !macro NSIS_HOOK_PREINSTALL
   StrCpy $KorbenUpgradeMode ""
-  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "try { $$ErrorActionPreference = 'Stop'; $$dir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'KorbenDNS'; if (!(Test-Path -LiteralPath (Join-Path $$dir 'installation.json'))) { exit 0 }; $$file = Get-Item -LiteralPath (Join-Path $$dir 'preferences.json'); if ($$file.Length -gt 65536 -or ($$file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }; $$enabled = ([IO.File]::ReadAllText($$file.FullName) | ConvertFrom-Json).enabled; if ($$enabled -isnot [bool]) { exit 1 }; if ($$enabled) { exit 10 }; exit 11 } catch { exit 1 }"`
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "try { $$ErrorActionPreference = 'Stop'; $$dirPath = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'KorbenDNS'; $$svc = Get-Service -Name 'KorbenDNS' -ErrorAction SilentlyContinue; if (!(Test-Path -LiteralPath $$dirPath)) { exit 0 }; $$dir = Get-Item -LiteralPath $$dirPath -Force; if (!($$dir.Attributes -band [IO.FileAttributes]::Directory) -or ($$dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { if ($$svc) { exit 1 }; exit 0 }; try { $$acl = Get-Acl -LiteralPath $$dir.FullName; $$owner = $$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { if ($$svc) { exit 1 }; exit 0 }; if (($$owner -ne 'S-1-5-18' -and $$owner -ne 'S-1-5-32-544') -or !$$acl.AreAccessRulesProtected) { if ($$svc) { exit 1 }; exit 0 }; $$instPath = Join-Path $$dir.FullName 'installation.json'; if (!(Test-Path -LiteralPath $$instPath)) { exit 0 }; $$inst = Get-Item -LiteralPath $$instPath -Force; if ($$inst.Attributes -band [IO.FileAttributes]::ReparsePoint) { if ($$svc) { exit 1 }; exit 0 }; $$file = Get-Item -LiteralPath (Join-Path $$dir.FullName 'preferences.json') -Force; if ($$file.Length -gt 65536 -or ($$file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { if ($$svc) { exit 1 }; exit 0 }; $$enabled = ([IO.File]::ReadAllText($$file.FullName) | ConvertFrom-Json).enabled; if ($$enabled -isnot [bool]) { if ($$svc) { exit 1 }; exit 0 }; if ($$enabled) { exit 10 }; exit 11 } catch { if ($$svc) { exit 1 }; exit 0 }"`
   Pop $0
   Pop $1
   ${If} $0 == 10
@@ -71,7 +71,9 @@ Var KorbenUpgradeMode
   nsExec::ExecToStack '"$INSTDIR\engine\bin\dns-personnel.exe" upgrade-service $KorbenUpgradeMode'
   Pop $0
   Pop $1
-  ${If} $0 != 0
+  ${If} $0 == 42
+    Abort "KORBEN DNS could not prepare its service data folder because it is temporarily locked or unavailable. Restart the computer and try again."
+  ${ElseIf} $0 != 0
     Abort "KORBEN DNS could not update its DNS service. Open the application to repair it."
   ${EndIf}
 !macroend
@@ -85,7 +87,10 @@ Var KorbenUpgradeMode
     nsExec::ExecToStack '"$INSTDIR\engine\bin\dns-personnel.exe" remove-package'
     Pop $0
     Pop $1
-    ${If} $0 != 0
+    ${If} $0 == 42
+      SetErrorLevel 42
+      Abort "KORBEN DNS could not access its service data folder because it is temporarily locked or unavailable. Restart the computer and try again."
+    ${ElseIf} $0 != 0
       SetErrorLevel 1
       Abort "KORBEN DNS could not restore network DNS settings. Repair the service before uninstalling."
     ${EndIf}

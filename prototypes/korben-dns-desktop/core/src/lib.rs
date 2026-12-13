@@ -30,6 +30,7 @@ pub mod tls;
 pub mod trust;
 #[path = "../../../dns-personnel-macos/src/ui_session.rs"]
 pub mod ui_session;
+pub mod wfp;
 #[path = "../../../dns-personnel-macos/src/wire.rs"]
 pub mod wire;
 #[cfg(target_os = "macos")]
@@ -62,6 +63,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub type Result<T> = std::result::Result<T, String>;
+pub const STATE_ENTRY_BLOCKED: &str = "STATE_ENTRY_BLOCKED";
+pub const STATE_ENTRY_BLOCKED_EXIT_CODE: i32 = 42;
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 pub struct Paths {
@@ -345,6 +348,9 @@ pub struct Status {
     /// DNS stays unavailable until it is corrected, system settings untouched.
     #[serde(default)]
     pub clock_wrong: bool,
+    /// Linux host where net.ipv4.ip_unprivileged_port_start <= 53.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unprivileged_port_warning: Option<String>,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -368,6 +374,7 @@ impl Default for Status {
             doh_queries: 0,
             certificate_warning: None,
             clock_wrong: false,
+            unprivileged_port_warning: None,
             controller_pid: std::process::id(),
             engine_generation: 0,
             sharing_error: None,

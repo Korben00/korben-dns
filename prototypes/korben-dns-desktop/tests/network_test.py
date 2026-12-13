@@ -13,13 +13,30 @@ class NetworkTests(unittest.TestCase):
   self.pin=patch.object(network,'RESOLVED_PIN',self.state/'resolved.conf');self.pin.start()
  def tearDown(self):self.pin.stop();self.tmp.cleanup()
  def test_stop_keeps_dns_snapshot_and_persistent_policy(self):
-  with self.ctx():
+  sysctl=self.state/'ip_unprivileged_port_start';sysctl.write_text('1024\n')
+  with self.ctx(),patch.object(network,'UNPRIVILEGED_PORT_START',sysctl):
    network.activate(self.state)
    before=(self.state/'network.json').read_bytes()
-   network.stop(self.state)
+   receipt=network.stop(self.state)
+   assert receipt=={'stopped':True,'dns_kept':True}
    assert self.dns['eth0']==network.LOCAL
    assert (self.state/'network.json').read_bytes()==before
    assert network.RESOLVED_PIN.read_text()==network.RESOLVED_POLICY
+ def test_stop_restores_dns_when_unprivileged_port_start_exposes_port_53(self):
+  assert network.parse_unprivileged_port_start('0\n')==0
+  assert network.parse_unprivileged_port_start('53\n')==53
+  assert network.parse_unprivileged_port_start('-1') is None
+  assert network.parse_unprivileged_port_start('invalid') is None
+  for raw in ('0\n','53\n'):
+   sysctl=self.state/'ip_unprivileged_port_start';sysctl.write_text(raw)
+   with self.ctx(),patch.object(network,'UNPRIVILEGED_PORT_START',sysctl):
+    network.activate(self.state)
+    assert self.dns['eth0']==network.LOCAL
+    receipt=network.stop(self.state)
+    assert receipt['stopped'] is True and receipt['dns_kept'] is False and receipt['restored'] is True
+    assert self.dns['eth0']==['192.168.1.1']
+    assert not (self.state/'network.json').exists()
+    assert not network.RESOLVED_PIN.exists()
  def test_explicit_recovery_preserves_an_administrator_edited_policy(self):
   network.RESOLVED_PIN.write_text('administrator choice')
   with self.ctx():

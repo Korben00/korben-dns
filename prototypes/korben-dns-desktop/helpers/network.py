@@ -17,6 +17,21 @@ ENV = {**os.environ, "LC_ALL": "C", "LANG": "C", "PATH": "/usr/sbin:/usr/bin:/sb
 RESOLV = Path("/etc/resolv.conf")
 RESOLVED_PIN = Path("/etc/systemd/resolved.conf.d/90-korben-dns.conf")
 RESOLVED_POLICY = "# KORBEN DNS: keep local DNS even while the app is stopped\n[Resolve]\nDNS=127.0.0.1 ::1\nFallbackDNS=\nDomains=~.\n"
+UNPRIVILEGED_PORT_START = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+
+def parse_unprivileged_port_start(raw):
+    try:
+        value = int(raw.strip())
+        return value if value >= 0 else None
+    except (ValueError, AttributeError):
+        return None
+
+def unprivileged_dns_port_exposed():
+    try:
+        value = parse_unprivileged_port_start(UNPRIVILEGED_PORT_START.read_text())
+    except OSError:
+        return False
+    return value is not None and value <= 53
 
 def pin_resolved():
     # resolvectl link settings are transient. This owned drop-in also keeps
@@ -78,7 +93,8 @@ def inspect():
             if not any(ip.network.subnet_of(block) for block in private): continue
             lan.append({"interface": link["ifname"], "address": str(ip.ip), "prefix": ip.network.prefixlen})
     dns = servers()
-    return {"lan": lan[:8], "route": {"local_default": bool(dns) and all(v in LOCAL for v in dns),
+    return {"lan": lan[:8], "unprivileged_port_exposed": unprivileged_dns_port_exposed(),
+            "route": {"local_default": bool(dns) and all(v in LOCAL for v in dns),
              "tailscale_override": any(v in ["100.100.100.100", "fd7a:115c:a1e0::53"] for v in dns), "default_servers": dns}}
 
 def save(path, data):
@@ -196,7 +212,10 @@ def activate(state):
     return {"applied": True, "changed": True}
 
 def stop(state):
-    """Close LAN firewall rules while keeping system DNS and its snapshot."""
+    """Close LAN firewall rules; restore system DNS on hosts where unprivileged accounts can bind port 53."""
+    if unprivileged_dns_port_exposed():
+        restore(state)
+        return {"stopped": True, "dns_kept": False, "restored": True, "unprivileged_port_exposed": True}
     clear_firewall(state)
     return {"stopped": True, "dns_kept": True}
 
@@ -274,7 +293,8 @@ def remove_owned_policy():
 
 def restore(state):
     clear_firewall(state)
-    # Explicit administrator recovery only; no automatic stop calls restore.
+    # Explicit administrator recovery, or automatic stop on hosts where
+    # ip_unprivileged_port_start <= 53 exposes localhost:53 when idle.
     snapshot = state / "network.json"
     if not snapshot.exists():
         remove_owned_policy()

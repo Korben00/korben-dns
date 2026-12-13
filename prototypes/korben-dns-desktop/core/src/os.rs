@@ -16,11 +16,20 @@ pub fn hide_console(command: &mut Command) {
         let _ = command;
     }
 }
+#[cfg(windows)]
+fn elevated_temp_dir(windows_dir: &Path, state: &Path) -> PathBuf {
+    if windows::is_trusted_state_dir(state) {
+        state.to_path_buf()
+    } else {
+        windows_dir.join("Temp")
+    }
+}
 pub fn trusted_process(command: &mut Command, paths: &Paths) {
     #[cfg(windows)]
     if privileged() {
         let system = windows::system_dir();
         if let Some(directory) = system.parent() {
+            let temp = elevated_temp_dir(directory, &paths.state);
             command
                 .env_clear()
                 .env("SystemRoot", directory)
@@ -30,8 +39,8 @@ pub fn trusted_process(command: &mut Command, paths: &Paths) {
                     "PSModulePath",
                     system.join("WindowsPowerShell/v1.0/Modules"),
                 )
-                .env("TEMP", &paths.state)
-                .env("TMP", &paths.state);
+                .env("TEMP", &temp)
+                .env("TMP", &temp);
         }
     }
     if Path::new(command.get_program()).starts_with(&paths.project) {
@@ -124,6 +133,7 @@ pub fn network(paths: &Paths, action: &str) -> Result<Value> {
         if privileged() {
             let system = windows::system_dir();
             let windows_dir = system.parent().ok_or("Windows system directory missing")?;
+            let temp = elevated_temp_dir(windows_dir, &paths.state);
             command
                 .env_clear()
                 .env("SystemRoot", windows_dir)
@@ -133,8 +143,8 @@ pub fn network(paths: &Paths, action: &str) -> Result<Value> {
                     "PSModulePath",
                     system.join("WindowsPowerShell/v1.0/Modules"),
                 )
-                .env("TEMP", &paths.state)
-                .env("TMP", &paths.state)
+                .env("TEMP", &temp)
+                .env("TMP", &temp)
                 .current_dir(&paths.project);
         }
         command
@@ -481,6 +491,128 @@ pub fn trusted_der(paths: &Paths) -> Result<Vec<u8>> {
     let _ = std::fs::remove_file(file);
     Ok(der)
 }
+pub fn ensure_dns_port_available(paths: &Paths, port: u16) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows::ensure_port_free(port, &paths.unbound())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (paths, port);
+        Ok(())
+    }
+}
+
+pub fn parse_unprivileged_port_start(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok()
+}
+
+pub fn unprivileged_dns_port_exposed(port_start: Option<u32>) -> bool {
+    port_start.is_some_and(|start| start <= 53)
+}
+
+pub fn linux_unprivileged_port_start() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+            .ok()
+            .and_then(|raw| parse_unprivileged_port_start(&raw))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+pub fn unprivileged_port_warning() -> Option<String> {
+    let start = linux_unprivileged_port_start()?;
+    unprivileged_dns_port_exposed(Some(start)).then(|| {
+        format!(
+            "Linux net.ipv4.ip_unprivileged_port_start is {start} (<= 53): unprivileged processes can bind port 53 while KORBEN DNS is stopped, so network DNS settings will be restored on stop."
+        )
+    })
+}
+
+pub const WINDOWS_ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+pub const WINDOWS_FILE_WRITE_DATA: u32 = 0x0000_0002;
+pub const WINDOWS_FILE_APPEND_DATA: u32 = 0x0000_0004;
+pub const WINDOWS_FILE_WRITE_EA: u32 = 0x0000_0010;
+pub const WINDOWS_FILE_DELETE_CHILD: u32 = 0x0000_0040;
+pub const WINDOWS_FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+pub const WINDOWS_DELETE: u32 = 0x0001_0000;
+pub const WINDOWS_WRITE_DAC: u32 = 0x0004_0000;
+pub const WINDOWS_WRITE_OWNER: u32 = 0x0008_0000;
+pub const WINDOWS_GENERIC_ALL: u32 = 0x1000_0000;
+pub const WINDOWS_GENERIC_WRITE: u32 = 0x4000_0000;
+
+pub const WINDOWS_UNTRUSTED_WRITE_MASK: u32 = WINDOWS_FILE_WRITE_DATA
+    | WINDOWS_FILE_APPEND_DATA
+    | WINDOWS_FILE_WRITE_EA
+    | WINDOWS_FILE_DELETE_CHILD
+    | WINDOWS_FILE_WRITE_ATTRIBUTES
+    | WINDOWS_DELETE
+    | WINDOWS_WRITE_DAC
+    | WINDOWS_WRITE_OWNER
+    | WINDOWS_GENERIC_WRITE
+    | WINDOWS_GENERIC_ALL;
+
+pub const WINDOWS_REGISTRY_MARKER_SDDL: &str =
+    "O:BAD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowsAceSummary {
+    pub ace_type: u8,
+    pub mask: u32,
+    pub trusted_sid: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowsStateDirDescriptor<'a> {
+    pub is_dir: bool,
+    pub is_reparse_point: bool,
+    pub owner_trusted: bool,
+    pub dacl_protected: bool,
+    pub dacl_valid: bool,
+    pub aces: &'a [WindowsAceSummary],
+}
+
+pub fn evaluate_windows_state_dir(
+    descriptor: &WindowsStateDirDescriptor<'_>,
+) -> std::result::Result<(), &'static str> {
+    if !descriptor.is_dir {
+        return Err("Service state entry is not a directory");
+    }
+    if descriptor.is_reparse_point {
+        return Err("Service state directory is a reparse point");
+    }
+    if !descriptor.owner_trusted {
+        return Err("Service state directory owner is untrusted");
+    }
+    if !descriptor.dacl_protected {
+        return Err("Service state directory DACL is not protected");
+    }
+    if !descriptor.dacl_valid || descriptor.aces.is_empty() {
+        return Err("Service state directory DACL is missing or invalid");
+    }
+    let mut has_trusted_ace = false;
+    for ace in descriptor.aces {
+        if ace.ace_type != WINDOWS_ACCESS_ALLOWED_ACE_TYPE {
+            return Err("Service state directory contains a non-allow ACE");
+        }
+        if ace.trusted_sid {
+            has_trusted_ace = true;
+        } else if (ace.mask & WINDOWS_UNTRUSTED_WRITE_MASK) != 0 {
+            return Err(
+                "Service state directory grants write or control access to an untrusted principal",
+            );
+        }
+    }
+    if !has_trusted_ace {
+        return Err("Service state directory DACL grants no trusted administrative access");
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[path = "windows.rs"]
 pub mod windows;
@@ -530,5 +662,74 @@ mod tests {
         assert!(french("fr-CA"));
         assert!(!french("de_DE:fr_FR"));
         assert!(!french("en_US"));
+    }
+    #[test]
+    fn unprivileged_port_start_parsing_and_threshold() {
+        assert_eq!(parse_unprivileged_port_start("0\n"), Some(0));
+        assert_eq!(parse_unprivileged_port_start(" 53 \n"), Some(53));
+        assert_eq!(parse_unprivileged_port_start("1024\n"), Some(1024));
+        assert_eq!(parse_unprivileged_port_start(""), None);
+        assert_eq!(parse_unprivileged_port_start("-1"), None);
+        assert_eq!(parse_unprivileged_port_start("invalid"), None);
+        assert!(unprivileged_dns_port_exposed(Some(0)));
+        assert!(unprivileged_dns_port_exposed(Some(53)));
+        assert!(!unprivileged_dns_port_exposed(Some(54)));
+        assert!(!unprivileged_dns_port_exposed(Some(1024)));
+        assert!(!unprivileged_dns_port_exposed(None));
+    }
+    #[test]
+    fn windows_state_dir_trust_predicate_enforces_owner_protected_dacl_and_read_only_others() {
+        let legitimate = [
+            WindowsAceSummary { ace_type: 0, mask: 0x001F_01FF, trusted_sid: true }, // SY Full
+            WindowsAceSummary { ace_type: 0, mask: 0x001F_01FF, trusted_sid: true }, // BA Full
+            WindowsAceSummary { ace_type: 0, mask: 0x0002_0000, trusted_sid: false }, // OW RC
+            WindowsAceSummary { ace_type: 0, mask: 0x0012_00A0, trusted_sid: false }, // LS traverse
+        ];
+        let base = WindowsStateDirDescriptor {
+            is_dir: true,
+            is_reparse_point: false,
+            owner_trusted: true,
+            dacl_protected: true,
+            dacl_valid: true,
+            aces: &legitimate,
+        };
+        assert!(evaluate_windows_state_dir(&base).is_ok());
+        assert!(evaluate_windows_state_dir(&WindowsStateDirDescriptor { is_dir: false, ..base }).is_err());
+        assert!(evaluate_windows_state_dir(&WindowsStateDirDescriptor { is_reparse_point: true, ..base }).is_err());
+        assert!(evaluate_windows_state_dir(&WindowsStateDirDescriptor { owner_trusted: false, ..base }).is_err());
+        assert!(evaluate_windows_state_dir(&WindowsStateDirDescriptor { dacl_protected: false, ..base }).is_err());
+        assert!(evaluate_windows_state_dir(&WindowsStateDirDescriptor { dacl_valid: false, ..base }).is_err());
+        assert!(evaluate_windows_state_dir(&WindowsStateDirDescriptor { aces: &[], ..base }).is_err());
+
+        let with_deny = [
+            legitimate[0],
+            WindowsAceSummary { ace_type: 1, mask: 0x001F_01FF, trusted_sid: false },
+        ];
+        assert!(evaluate_windows_state_dir(&WindowsStateDirDescriptor { aces: &with_deny, ..base }).is_err());
+
+        for bit in [
+            WINDOWS_FILE_WRITE_DATA,
+            WINDOWS_FILE_APPEND_DATA,
+            WINDOWS_FILE_WRITE_EA,
+            WINDOWS_FILE_DELETE_CHILD,
+            WINDOWS_FILE_WRITE_ATTRIBUTES,
+            WINDOWS_DELETE,
+            WINDOWS_WRITE_DAC,
+            WINDOWS_WRITE_OWNER,
+            WINDOWS_GENERIC_WRITE,
+            WINDOWS_GENERIC_ALL,
+        ] {
+            let hostile = [
+                legitimate[0],
+                WindowsAceSummary { ace_type: 0, mask: bit, trusted_sid: false },
+            ];
+            assert!(
+                evaluate_windows_state_dir(&WindowsStateDirDescriptor { aces: &hostile, ..base }).is_err(),
+                "bit 0x{bit:08x} must be rejected for untrusted SID"
+            );
+        }
+        assert!(WINDOWS_REGISTRY_MARKER_SDDL.contains("(A;CI;KA;;;SY)"));
+        assert!(WINDOWS_REGISTRY_MARKER_SDDL.contains("(A;CI;KA;;;BA)"));
+        assert!(WINDOWS_REGISTRY_MARKER_SDDL.contains("(A;CI;KR;;;BU)"));
     }
 }

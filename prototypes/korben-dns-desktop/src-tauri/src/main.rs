@@ -243,8 +243,13 @@ async fn restore_network(app: tauri::AppHandle, quit_after: bool) -> Result<Valu
             return Err("This resolver belongs to another user".into());
         }
         SESSION_OPENED.store(true, Ordering::Release);
-        os::elevate(&executable(&app)?, &["restore-network".into()])
-            .map_err(|_| "RESTORE_FAILED".to_owned())?;
+        os::elevate(&executable(&app)?, &["restore-network".into()]).map_err(|error| {
+            if error == korben_dns_core::STATE_ENTRY_BLOCKED {
+                error
+            } else {
+                "RESTORE_FAILED".to_owned()
+            }
+        })?;
         let network = os::network(&service::paths(), "inspect").map_err(|_| "RESTORE_UNCONFIRMED".to_owned())?;
         if !service::network_restored(&network) {
             return Err("RESTORE_UNCONFIRMED".into());

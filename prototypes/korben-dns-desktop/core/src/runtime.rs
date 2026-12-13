@@ -464,6 +464,7 @@ struct Engine {
 }
 impl Engine {
     fn launch(paths: &Paths, port: u16, doh: u16, root: Option<&std::path::Path>, lan: Option<Vec<preferences::Lan>>) -> Result<Self> {
+        os::ensure_dns_port_available(paths, port)?;
         let ipv6_upstream = ipv6_upstream();
         apply_config(paths, port, doh, root, lan.as_deref().unwrap_or_default())?;
         let preferences = preferences::load(paths)?;
@@ -655,6 +656,7 @@ fn start_engine(
     }
     let strict_claim = persistent && intent.manage_system_dns && intent.relay.is_some();
     if strict_claim {
+        os::ensure_dns_port_available(paths, port)?;
         beat(paths, status);
         status.system_dns_changed = false;
         status.system_dns_changed = activation_confirmed(&os::network(paths, "activate")?);
@@ -765,9 +767,14 @@ pub fn run(
         &paths.state.join("control-port"),
         control_port.to_string().as_bytes(),
     )?;
+    let unprivileged_port_warning = os::unprivileged_port_warning();
+    if let Some(ref warning) = unprivileged_port_warning {
+        eprintln!("{warning}");
+    }
     let mut status = Status {
         port,
         persistent,
+        unprivileged_port_warning,
         ..Default::default()
     };
     let mut engine: Option<Engine> = None;
@@ -833,7 +840,11 @@ pub fn run(
             // The engine stops even if local-sharing cleanup fails.
             let restored = if persistent && !shutdown_cleaned {
                 beat(paths, &mut status);
-                os::network(paths, "stop").map(|_| ())
+                os::network(paths, "stop").map(|receipt| {
+                    if receipt["dns_kept"] == false {
+                        status.system_dns_changed = false;
+                    }
+                })
             } else {
                 Ok(())
             };
@@ -1046,7 +1057,10 @@ pub fn run(
                                 status.root_in_use = false;
                                 status.phase = "paused".into();
                                 if persistent {
-                                    os::network(paths, "stop")?;
+                                    let receipt = os::network(paths, "stop")?;
+                                    if receipt["dns_kept"] == false {
+                                        status.system_dns_changed = false;
+                                    }
                                 }
                             } else if engine.is_none() {
                                 next_start = 0;
@@ -1059,7 +1073,10 @@ pub fn run(
                     Request::Shutdown => {
                         if persistent {
                             beat(paths, &mut status);
-                            os::network(paths, "stop")?;
+                            let receipt = os::network(paths, "stop")?;
+                            if receipt["dns_kept"] == false {
+                                status.system_dns_changed = false;
+                            }
                         }
                         let mut value = preferences::load(paths)?;
                         value.enabled = false;
@@ -1101,7 +1118,10 @@ pub fn run(
                         inspector.invalidate();
                         if persistent {
                             beat(paths, &mut status);
-                            os::network(paths, "stop")?;
+                            let receipt = os::network(paths, "stop")?;
+                            if receipt["dns_kept"] == false {
+                                status.system_dns_changed = false;
+                            }
                         }
                         let mut value = preferences::load(paths)?;
                         value.enabled = false;

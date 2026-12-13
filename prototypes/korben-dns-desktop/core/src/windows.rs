@@ -125,85 +125,735 @@ pub fn read_trusted_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     }
     Ok(data)
 }
-pub fn publish_marker(path: &Path, data: &[u8]) -> Result<()> {
-    let staged = crate::service::base().join("installation-public.tmp");
-    crate::atomic_write(&staged, data)?;
-    apply_acl(&staged, Some("(A;;FR;;;BU)"))?;
-    std::fs::rename(staged, path).map_err(|error| error.to_string())
+pub const REGISTRY_MARKER_SUBKEY: &str = "SOFTWARE\\KORBEN DNS";
+pub const REGISTRY_MARKER_VALUE: &str = "Installation";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryMarker {
+    KeyAbsent,
+    Present(Vec<u8>),
+    Invalid(String),
 }
-pub fn prepare_state_dir(path: &Path) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
-            return Err("Invalid service state directory".into());
+
+pub fn read_registry_marker() -> RegistryMarker {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        KEY_WOW64_64KEY, RRF_RT_REG_SZ,
+    };
+    let subkey = wide(REGISTRY_MARKER_SUBKEY);
+    let value_name = wide(REGISTRY_MARKER_VALUE);
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let open = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        );
+        if open == ERROR_FILE_NOT_FOUND || open == ERROR_PATH_NOT_FOUND {
+            return RegistryMarker::KeyAbsent;
         }
-        unsafe {
-            let mut owner = std::ptr::null_mut();
-            let mut descriptor = std::ptr::null_mut();
-            let code = GetNamedSecurityInfoW(
-                wide(&path.to_string_lossy()).as_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                &mut owner,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut descriptor,
-            );
-            if code != 0 {
-                return Err("Cannot verify service state ownership".into());
-            }
-            let mut text = std::ptr::null_mut();
-            let ok = ConvertSidToStringSidW(owner, &mut text);
-            let sid = if ok != 0 {
-                let mut n = 0;
-                while *text.add(n) != 0 {
-                    n += 1;
+        if open != ERROR_SUCCESS || hkey.is_null() {
+            return RegistryMarker::Invalid(format!(
+                "Cannot open installation registry key (error {open})"
+            ));
+        }
+        let mut bytes: u32 = 0;
+        let query_len = RegGetValueW(
+            hkey,
+            std::ptr::null(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        );
+        if query_len != ERROR_SUCCESS || bytes == 0 || bytes > 8194 || bytes % 2 != 0 {
+            RegCloseKey(hkey);
+            return RegistryMarker::Invalid(format!(
+                "Invalid installation registry marker (error {query_len})"
+            ));
+        }
+        let mut buffer = vec![0u16; (bytes as usize) / 2];
+        let mut capacity = bytes;
+        let read = RegGetValueW(
+            hkey,
+            std::ptr::null(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut capacity,
+        );
+        RegCloseKey(hkey);
+        if read != ERROR_SUCCESS {
+            return RegistryMarker::Invalid(format!(
+                "Cannot read installation registry marker (error {read})"
+            ));
+        }
+        let units = (capacity as usize / 2).min(buffer.len());
+        let trimmed = buffer[..units]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(units);
+        let text = String::from_utf16_lossy(&buffer[..trimmed]);
+        let raw = text.into_bytes();
+        if raw.len() > 4096 {
+            return RegistryMarker::Invalid("Installation registry marker too large".into());
+        }
+        RegistryMarker::Present(raw)
+    }
+}
+
+pub fn publish_marker(legacy_path: &Path, data: &[u8]) -> Result<()> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetKeySecurity, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_ALL_ACCESS, KEY_WOW64_64KEY, REG_OPENED_EXISTING_KEY, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    let text = std::str::from_utf8(data).map_err(|_| "Installation marker is not valid UTF-8")?;
+    if let RegistryMarker::Present(existing) = read_registry_marker() {
+        if existing == data {
+            let _ = remove_trusted_legacy_marker(legacy_path);
+            return Ok(());
+        }
+    }
+    let subkey = wide(REGISTRY_MARKER_SUBKEY);
+    let value_name = wide(REGISTRY_MARKER_VALUE);
+    let value_wide = wide(text);
+    unsafe {
+        let mut descriptor = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(os::WINDOWS_REGISTRY_MARKER_SDDL).as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let mut disposition: u32 = 0;
+        let created = RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+            &attributes,
+            &mut hkey,
+            &mut disposition,
+        );
+        if created != ERROR_SUCCESS || hkey.is_null() {
+            LocalFree(descriptor.cast());
+            return Err(format!("Cannot create installation registry key (error {created})"));
+        }
+        let sec_code = if disposition == REG_OPENED_EXISTING_KEY {
+            RegSetKeySecurity(
+                hkey,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            )
+        } else {
+            ERROR_SUCCESS
+        };
+        LocalFree(descriptor.cast());
+        if sec_code != ERROR_SUCCESS {
+            RegCloseKey(hkey);
+            return Err(format!(
+                "Cannot secure installation registry key (error {sec_code})"
+            ));
+        }
+        let written = RegSetValueExW(
+            hkey,
+            value_name.as_ptr(),
+            0,
+            REG_SZ,
+            value_wide.as_ptr().cast::<u8>(),
+            (value_wide.len() * 2) as u32,
+        );
+        RegCloseKey(hkey);
+        if written != ERROR_SUCCESS {
+            return Err(format!(
+                "Cannot write installation registry marker (error {written})"
+            ));
+        }
+    }
+    let _ = remove_trusted_legacy_marker(legacy_path);
+    Ok(())
+}
+
+pub fn remove_registry_marker() -> Result<()> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteKeyExW, RegDeleteTreeW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_ALL_ACCESS, KEY_WOW64_64KEY,
+    };
+    let subkey = wide(REGISTRY_MARKER_SUBKEY);
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let open = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+            &mut hkey,
+        );
+        if open == ERROR_FILE_NOT_FOUND || open == ERROR_PATH_NOT_FOUND {
+            return Ok(());
+        }
+        if open != ERROR_SUCCESS || hkey.is_null() {
+            return Err(format!(
+                "Cannot open installation registry key for removal (error {open})"
+            ));
+        }
+        let _ = RegDeleteTreeW(hkey, std::ptr::null());
+        RegCloseKey(hkey);
+        let del = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), KEY_WOW64_64KEY, 0);
+        if del != ERROR_SUCCESS && del != ERROR_FILE_NOT_FOUND && del != ERROR_PATH_NOT_FOUND {
+            return Err(format!(
+                "Cannot remove installation registry key (error {del})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sid_is_admin_or_system(sid: PSID) -> bool {
+    !sid.is_null()
+        && unsafe {
+            IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+        }
+}
+
+/// Removes the legacy ProgramData marker file by handle only if it is a
+/// regular, non-reparse-point file owned by SYSTEM/Administrators with no
+/// untrusted write/control ACE.
+pub fn remove_trusted_legacy_marker(path: &Path) -> Result<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FileAttributeTagInfo, FileDispositionInfo, GetFileInformationByHandleEx,
+        SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+    };
+    let name = wide(&path.to_string_lossy());
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Ok(());
+        }
+        return Err(std::io::Error::from_raw_os_error(err as i32).to_string());
+    }
+    let _owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    unsafe {
+        let mut tag: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            std::ptr::addr_of_mut!(tag).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        ) == 0
+        {
+            return Err("Cannot inspect legacy installation marker".into());
+        }
+        if (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+            || (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err("Untrusted legacy installation marker".into());
+        }
+        let mut owner = std::ptr::null_mut();
+        let mut acl = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        if GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut acl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        ) != 0
+        {
+            return Err("Cannot verify legacy marker permissions".into());
+        }
+        let valid = sid_is_admin_or_system(owner)
+            && !acl.is_null()
+            && IsValidAcl(acl) != 0
+            && (0..u32::from((*acl).AceCount)).all(|index| {
+                let mut entry = std::ptr::null_mut();
+                if GetAce(acl, index, &mut entry) == 0 || (*entry.cast::<ACE_HEADER>()).AceType != 0
+                {
+                    return false;
                 }
-                String::from_utf16_lossy(std::slice::from_raw_parts(text, n))
-            } else {
-                String::new()
-            };
-            if !text.is_null() {
-                LocalFree(text.cast());
-            }
-            LocalFree(descriptor.cast());
-            if sid != "S-1-5-18" && sid != "S-1-5-32-544" {
-                return Err(
-                    "The existing service folder is not owned by the system or administrators"
-                        .into(),
-                );
-            }
+                let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+                (*ace).Mask & !FILE_GENERIC_READ == 0
+                    || sid_is_admin_or_system(std::ptr::addr_of_mut!((*ace).SidStart).cast())
+            });
+        LocalFree(descriptor.cast());
+        if !valid {
+            return Err("Untrusted legacy installation marker owner or ACL".into());
         }
-    } else {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        if SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            std::ptr::addr_of!(disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+    }
+    Ok(())
+}
+
+#[repr(C)]
+struct TokenPrivileges2 {
+    privilege_count: u32,
+    privileges: [LUID_AND_ATTRIBUTES; 2],
+}
+
+/// Temporarily enables `SeBackupPrivilege` and `SeRestorePrivilege` strictly
+/// around `CreateFileW` on the state root so deny ACEs such as
+/// Isolates `SeBackupPrivilege` and `SeRestorePrivilege` to the calling thread
+/// using `ImpersonateSelf` + `OpenThreadToken` so concurrent threads and child
+/// processes never inherit elevated backup/restore privileges.
+struct BackupRestorePrivilegeGuard {
+    token: HANDLE,
+    previous: TokenPrivileges2,
+    impersonating: bool,
+    adjusted: bool,
+}
+
+impl BackupRestorePrivilegeGuard {
+    fn acquire() -> Option<Self> {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::Security::{ImpersonateSelf, RevertToSelf, SecurityImpersonation};
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
         unsafe {
-            let mut descriptor = std::ptr::null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)").as_ptr(),
-                1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
+            if ImpersonateSelf(SecurityImpersonation) == 0 {
+                return None;
             }
-            let attributes = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor,
-                bInheritHandle: 0,
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                1,
+                &mut token,
+            ) == 0
+                || token.is_null()
+            {
+                let _ = RevertToSelf();
+                return None;
+            }
+            let mut backup_luid: LUID = std::mem::zeroed();
+            let mut restore_luid: LUID = std::mem::zeroed();
+            if LookupPrivilegeValueW(std::ptr::null(), SE_BACKUP_NAME, &mut backup_luid) == 0
+                || LookupPrivilegeValueW(std::ptr::null(), SE_RESTORE_NAME, &mut restore_luid) == 0
+            {
+                CloseHandle(token);
+                let _ = RevertToSelf();
+                return None;
+            }
+            let new_state = TokenPrivileges2 {
+                privilege_count: 2,
+                privileges: [
+                    LUID_AND_ATTRIBUTES {
+                        Luid: backup_luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    },
+                    LUID_AND_ATTRIBUTES {
+                        Luid: restore_luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    },
+                ],
             };
-            let ok = windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(
-                wide(&path.to_string_lossy()).as_ptr(),
-                &attributes,
+            let mut previous: TokenPrivileges2 = std::mem::zeroed();
+            let mut return_len: u32 = 0;
+            let ok = AdjustTokenPrivileges(
+                token,
+                0,
+                std::ptr::addr_of!(new_state).cast::<TOKEN_PRIVILEGES>(),
+                std::mem::size_of::<TokenPrivileges2>() as u32,
+                std::ptr::addr_of_mut!(previous).cast::<TOKEN_PRIVILEGES>(),
+                &mut return_len,
             );
-            let error = std::io::Error::last_os_error();
-            LocalFree(descriptor.cast());
-            if ok == 0 {
-                return Err(error.to_string());
+            let err = GetLastError();
+            if ok == 0 || err != ERROR_SUCCESS {
+                if ok != 0 && previous.privilege_count > 0 {
+                    AdjustTokenPrivileges(
+                        token,
+                        0,
+                        std::ptr::addr_of!(previous).cast::<TOKEN_PRIVILEGES>(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                }
+                CloseHandle(token);
+                let _ = RevertToSelf();
+                return None;
+            }
+            Some(Self {
+                token,
+                previous,
+                impersonating: true,
+                adjusted: true,
+            })
+        }
+    }
+}
+
+impl Drop for BackupRestorePrivilegeGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Security::RevertToSelf;
+        unsafe {
+            if self.adjusted && !self.token.is_null() {
+                if self.previous.privilege_count > 0 {
+                    AdjustTokenPrivileges(
+                        self.token,
+                        0,
+                        std::ptr::addr_of!(self.previous).cast::<TOKEN_PRIVILEGES>(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                }
+                CloseHandle(self.token);
+            }
+            if self.impersonating {
+                let _ = RevertToSelf();
             }
         }
     }
-    protect_state(path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateDirTrust {
+    Missing,
+    Trusted,
+    Untrusted(String),
+    Blocked(String),
+}
+
+fn inspect_state_handle(handle: HANDLE) -> std::result::Result<(), &'static str> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    };
+    unsafe {
+        let mut tag: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            std::ptr::addr_of_mut!(tag).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        ) == 0
+        {
+            return Err("Cannot inspect service state directory attributes");
+        }
+        let is_dir = (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let is_reparse_point = (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+        let mut owner = std::ptr::null_mut();
+        let mut acl = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        if GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut acl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        ) != 0
+        {
+            return Err("Cannot read service state directory security descriptor");
+        }
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        let control_ok = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0;
+        let dacl_protected = control_ok && (control & SE_DACL_PROTECTED) != 0;
+        let owner_trusted = sid_is_admin_or_system(owner);
+        let dacl_valid = !acl.is_null() && IsValidAcl(acl) != 0;
+        let mut aces = Vec::new();
+        if dacl_valid {
+            for index in 0..u32::from((*acl).AceCount) {
+                let mut entry = std::ptr::null_mut();
+                if GetAce(acl, index, &mut entry) == 0 || entry.is_null() {
+                    LocalFree(descriptor.cast());
+                    return Err("Cannot read service state directory ACL entry");
+                }
+                let header = &*entry.cast::<ACE_HEADER>();
+                if header.AceType == os::WINDOWS_ACCESS_ALLOWED_ACE_TYPE {
+                    let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+                    aces.push(os::WindowsAceSummary {
+                        ace_type: header.AceType,
+                        mask: (*ace).Mask,
+                        trusted_sid: sid_is_admin_or_system(
+                            std::ptr::addr_of_mut!((*ace).SidStart).cast(),
+                        ),
+                    });
+                } else {
+                    aces.push(os::WindowsAceSummary {
+                        ace_type: header.AceType,
+                        mask: 0,
+                        trusted_sid: false,
+                    });
+                }
+            }
+        }
+        LocalFree(descriptor.cast());
+        os::evaluate_windows_state_dir(&os::WindowsStateDirDescriptor {
+            is_dir,
+            is_reparse_point,
+            owner_trusted,
+            dacl_protected,
+            dacl_valid,
+            aces: &aces,
+        })
+    }
+}
+
+fn open_state_handle(path: &Path, access: u32) -> std::result::Result<HANDLE, u32> {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let name = wide(&path.to_string_lossy());
+    let try_open = || unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    // First attempt without touching token privileges; only enable thread-local
+    // SeBackupPrivilege/SeRestorePrivilege when blocked by a deny ACE.
+    let handle = try_open();
+    if handle != INVALID_HANDLE_VALUE {
+        return Ok(handle);
+    }
+    let first_error = unsafe { GetLastError() };
+    if first_error != ERROR_ACCESS_DENIED {
+        return Err(first_error);
+    }
+    let Some(_privileges) = BackupRestorePrivilegeGuard::acquire() else {
+        return Err(first_error);
+    };
+    let retry_handle = try_open();
+    if retry_handle == INVALID_HANDLE_VALUE {
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(retry_handle)
+    }
+}
+
+pub fn inspect_state_dir(path: &Path) -> StateDirTrust {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, READ_CONTROL};
+    match open_state_handle(path, FILE_READ_ATTRIBUTES | READ_CONTROL) {
+        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => StateDirTrust::Missing,
+        Err(code) => StateDirTrust::Blocked(format!("Cannot open service state directory (error {code})")),
+        Ok(handle) => {
+            let _owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+            match inspect_state_handle(handle) {
+                Ok(()) => StateDirTrust::Trusted,
+                Err(reason) => StateDirTrust::Untrusted(reason.to_owned()),
+            }
+        }
+    }
+}
+
+pub fn verify_trusted_state_dir(path: &Path) -> Result<()> {
+    match inspect_state_dir(path) {
+        StateDirTrust::Trusted => Ok(()),
+        StateDirTrust::Blocked(_) => Err(crate::STATE_ENTRY_BLOCKED.into()),
+        StateDirTrust::Missing => Err("Service state directory is missing".into()),
+        StateDirTrust::Untrusted(reason) => {
+            eprintln!("Untrusted service state directory: {reason}");
+            Err(crate::STATE_ENTRY_BLOCKED.into())
+        }
+    }
+}
+
+pub fn is_trusted_state_dir(path: &Path) -> bool {
+    matches!(inspect_state_dir(path), StateDirTrust::Trusted)
+}
+
+fn untrusted_quarantine_name(base_name: &str, attempt: usize) -> String {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::AtomicU64;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(now.as_nanos().to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update((attempt as u64).to_le_bytes());
+    hasher.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let digest = hasher.finalize();
+    let suffix: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{base_name}.untrusted-{}-{suffix}", now.as_secs())
+}
+
+fn rename_handle_aside(handle: HANDLE, new_name: &str) -> std::result::Result<(), u32> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
+    };
+    let name_units: Vec<u16> = new_name.encode_utf16().collect();
+    let header_len = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let name_bytes = name_units.len() * 2;
+    let total_len = header_len + name_bytes + 2;
+    let word_count = total_len.div_ceil(std::mem::size_of::<u64>());
+    let mut buffer = vec![0u64; word_count];
+    unsafe {
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).Anonymous.ReplaceIfExists = false;
+        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).FileNameLength = name_bytes as u32;
+        let dest = buffer.as_mut_ptr().cast::<u8>().add(header_len).cast::<u16>();
+        std::ptr::copy_nonoverlapping(name_units.as_ptr(), dest, name_units.len());
+        *dest.add(name_units.len()) = 0;
+        if SetFileInformationByHandle(
+            handle,
+            FileRenameInfo,
+            buffer.as_ptr().cast(),
+            total_len as u32,
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+    }
+    Ok(())
+}
+
+fn create_protected_state_dir(path: &Path) -> std::result::Result<(), u32> {
+    unsafe {
+        let mut descriptor = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(BASE_SDDL).as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let ok = windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(
+            wide(&path.to_string_lossy()).as_ptr(),
+            &attributes,
+        );
+        let err = GetLastError();
+        LocalFree(descriptor.cast());
+        if ok == 0 {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Safely claims `%ProgramData%\KorbenDNS` on a single handle:
+/// - If already trusted, hardens its tree and confirms trust.
+/// - If untrusted (wrong owner, unprotected DACL, untrusted write/deny ACE,
+///   reparse point or regular file), renames it aside on the same handle to
+///   `KorbenDNS.untrusted-<timestamp>-<random>` without following reparse
+///   points, creates a fresh protected directory, and hardens its tree.
+/// - If locked by an active handle without `FILE_SHARE_DELETE` or caught in a
+///   recreation race, returns `STATE_ENTRY_BLOCKED`.
+pub fn claim_state_dir(path: &Path) -> Result<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES, READ_CONTROL};
+    const MAX_CLAIM_ATTEMPTS: usize = 5;
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("KorbenDNS");
+
+    for attempt in 0..MAX_CLAIM_ATTEMPTS {
+        match open_state_handle(path, DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL) {
+            Ok(handle) => {
+                let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+                if inspect_state_handle(handle).is_ok() {
+                    drop(owned);
+                    protect_state(path)?;
+                    verify_trusted_state_dir(path)?;
+                    return Ok(());
+                }
+                let quarantine = untrusted_quarantine_name(base_name, attempt);
+                let renamed = rename_handle_aside(handle, &quarantine);
+                drop(owned);
+                match renamed {
+                    Ok(()) => {}
+                    Err(ERROR_ALREADY_EXISTS) => continue,
+                    Err(_) => return Err(crate::STATE_ENTRY_BLOCKED.into()),
+                }
+            }
+            Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => {}
+            Err(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED) => {
+                return Err(crate::STATE_ENTRY_BLOCKED.into());
+            }
+            Err(code) => {
+                return Err(std::io::Error::from_raw_os_error(code as i32).to_string());
+            }
+        }
+        match create_protected_state_dir(path) {
+            Ok(()) => {
+                protect_state(path)?;
+                verify_trusted_state_dir(path)?;
+                return Ok(());
+            }
+            Err(ERROR_ALREADY_EXISTS) => continue,
+            Err(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION) => {
+                return Err(crate::STATE_ENTRY_BLOCKED.into());
+            }
+            Err(code) => {
+                return Err(std::io::Error::from_raw_os_error(code as i32).to_string());
+            }
+        }
+    }
+    Err(crate::STATE_ENTRY_BLOCKED.into())
+}
+
+pub fn prepare_state_dir(path: &Path) -> Result<()> {
+    claim_state_dir(path)
 }
 /// System and administrators only, on the whole state tree.
 pub fn protect_state(path: &Path) -> Result<()> {
@@ -323,6 +973,8 @@ pub fn elevate(executable: &Path, arguments: &[String]) -> Result<()> {
         CloseHandle(info.hProcess);
         if wait == WAIT_OBJECT_0 && exit == 0 {
             Ok(())
+        } else if wait == WAIT_OBJECT_0 && exit == crate::STATE_ENTRY_BLOCKED_EXIT_CODE as u32 {
+            Err(crate::STATE_ENTRY_BLOCKED.into())
         } else {
             Err("The installation did not complete successfully".into())
         }
@@ -493,6 +1145,9 @@ pub fn delete_service() -> Result<()> {
         _ => Err("Could not delete the DNS service".into()),
     }
 }
+pub fn service_installed() -> Result<bool> {
+    service_state().map(|state| state.is_some())
+}
 fn service_state() -> Result<Option<u32>> {
     unsafe {
         let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
@@ -610,6 +1265,14 @@ unsafe extern "system" {
 #[link(name = "iphlpapi")]
 unsafe extern "system" {
     fn GetExtendedTcpTable(
+        table: *mut c_void,
+        size: *mut u32,
+        order: BOOL,
+        family: u32,
+        class: i32,
+        reserved: u32,
+    ) -> u32;
+    fn GetExtendedUdpTable(
         table: *mut c_void,
         size: *mut u32,
         order: BOOL,
@@ -934,6 +1597,182 @@ struct TcpRow {
     remote_addr: u32,
     remote_port: u32,
     pid: u32,
+}
+#[repr(C)]
+struct Tcp6Row {
+    local_addr: [u8; 16],
+    local_scope_id: u32,
+    local_port: u32,
+    remote_addr: [u8; 16],
+    remote_scope_id: u32,
+    remote_port: u32,
+    state: u32,
+    pid: u32,
+}
+#[repr(C)]
+struct UdpRow {
+    local_addr: u32,
+    local_port: u32,
+    pid: u32,
+}
+#[repr(C)]
+struct Udp6Row {
+    local_addr: [u8; 16],
+    local_scope_id: u32,
+    local_port: u32,
+    pid: u32,
+}
+
+fn query_iphlp_table(mut fetch: impl FnMut(*mut c_void, *mut u32) -> u32) -> Option<Vec<u8>> {
+    let mut size = 0u32;
+    fetch(std::ptr::null_mut(), &mut size);
+    if size == 0 {
+        return None;
+    }
+    for _ in 0..4 {
+        let mut buffer = vec![0u8; size as usize + 4096];
+        let mut capacity = buffer.len() as u32;
+        let code = fetch(buffer.as_mut_ptr().cast(), &mut capacity);
+        if code == ERROR_SUCCESS {
+            return Some(buffer);
+        }
+        if code != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        size = capacity;
+    }
+    None
+}
+
+fn process_image(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buffer = vec![0u16; 32768];
+        let mut size = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size);
+        CloseHandle(process);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        Some(std::ffi::OsString::from_wide(&buffer[..size as usize]).into())
+    }
+}
+
+fn image_matches(actual: Option<&Path>, expected: &Path) -> bool {
+    let Some(actual) = actual else {
+        return false;
+    };
+    let normalize = |p: &Path| {
+        dunce::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    };
+    normalize(actual) == normalize(expected)
+}
+
+/// Verifies that no foreign process occupies local port 53 (or `port`) on
+/// UDP or TCP, IPv4 or IPv6, including wildcard listeners `0.0.0.0:53` and
+/// `[::]:53` as well as `127.0.0.1:53`, `[::1]:53` and `[::ffff:127.0.0.1]:53`.
+pub fn ensure_port_free(port: u16, expected_image: &Path) -> Result<()> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const UDP_TABLE_OWNER_PID: i32 = 1;
+    const TCP_TABLE_OWNER_PID_LISTENER: i32 = 3;
+
+    let report = |proto: &str, addr: IpAddr, pid: u32| -> Result<()> {
+        let image = process_image(pid);
+        // On local DNS port 53, only exempt the installed unbound.exe when it
+        // runs under LocalService (S-1-5-19), preventing a standard user from
+        // bypassing this check by launching unbound.exe with a hostile config.
+        let owner_ok = port != crate::wfp::DNS_PORT
+            || process_owner(pid).as_deref() == Some("S-1-5-19");
+        if image_matches(image.as_deref(), expected_image) && owner_ok {
+            return Ok(());
+        }
+        let image_text = image
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "unknown".into());
+        Err(format!(
+            "Port {port} is already occupied on {proto} {addr}:{port} by PID {pid} ({image_text})"
+        ))
+    };
+
+    if let Some(buf) = query_iphlp_table(|ptr, len| unsafe {
+        GetExtendedUdpTable(ptr, len, 0, AF_INET, UDP_TABLE_OWNER_PID, 0)
+    }) {
+        let count = u32::from_ne_bytes(buf[..4].try_into().unwrap_or([0; 4])) as usize;
+        if 4 + count * std::mem::size_of::<UdpRow>() <= buf.len() {
+            let rows = unsafe { buf.as_ptr().add(4).cast::<UdpRow>() };
+            for i in 0..count {
+                let row = unsafe { std::ptr::read_unaligned(rows.add(i)) };
+                let ip = IpAddr::V4(Ipv4Addr::from(row.local_addr.to_ne_bytes()));
+                let local_port = u16::from_be(row.local_port as u16);
+                if crate::wfp::conflicts_with_local_dns(ip, local_port, port) {
+                    report("UDP", ip, row.pid)?;
+                }
+            }
+        }
+    }
+
+    if let Some(buf) = query_iphlp_table(|ptr, len| unsafe {
+        GetExtendedUdpTable(ptr, len, 0, AF_INET6, UDP_TABLE_OWNER_PID, 0)
+    }) {
+        let count = u32::from_ne_bytes(buf[..4].try_into().unwrap_or([0; 4])) as usize;
+        if 4 + count * std::mem::size_of::<Udp6Row>() <= buf.len() {
+            let rows = unsafe { buf.as_ptr().add(4).cast::<Udp6Row>() };
+            for i in 0..count {
+                let row = unsafe { std::ptr::read_unaligned(rows.add(i)) };
+                let ip = IpAddr::V6(Ipv6Addr::from(row.local_addr));
+                let local_port = u16::from_be(row.local_port as u16);
+                if crate::wfp::conflicts_with_local_dns(ip, local_port, port) {
+                    report("UDP", ip, row.pid)?;
+                }
+            }
+        }
+    }
+
+    if let Some(buf) = query_iphlp_table(|ptr, len| unsafe {
+        GetExtendedTcpTable(ptr, len, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+    }) {
+        let count = u32::from_ne_bytes(buf[..4].try_into().unwrap_or([0; 4])) as usize;
+        if 4 + count * std::mem::size_of::<TcpRow>() <= buf.len() {
+            let rows = unsafe { buf.as_ptr().add(4).cast::<TcpRow>() };
+            for i in 0..count {
+                let row = unsafe { std::ptr::read_unaligned(rows.add(i)) };
+                let ip = IpAddr::V4(Ipv4Addr::from(row.local_addr.to_ne_bytes()));
+                let local_port = u16::from_be(row.local_port as u16);
+                if crate::wfp::conflicts_with_local_dns(ip, local_port, port) {
+                    report("TCP", ip, row.pid)?;
+                }
+            }
+        }
+    }
+
+    if let Some(buf) = query_iphlp_table(|ptr, len| unsafe {
+        GetExtendedTcpTable(ptr, len, 0, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0)
+    }) {
+        let count = u32::from_ne_bytes(buf[..4].try_into().unwrap_or([0; 4])) as usize;
+        if 4 + count * std::mem::size_of::<Tcp6Row>() <= buf.len() {
+            let rows = unsafe { buf.as_ptr().add(4).cast::<Tcp6Row>() };
+            for i in 0..count {
+                let row = unsafe { std::ptr::read_unaligned(rows.add(i)) };
+                let ip = IpAddr::V6(Ipv6Addr::from(row.local_addr));
+                let local_port = u16::from_be(row.local_port as u16);
+                if crate::wfp::conflicts_with_local_dns(ip, local_port, port) {
+                    report("TCP", ip, row.pid)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 fn owning_pid(local: std::net::SocketAddr, peer: std::net::SocketAddr) -> Option<u32> {
     let (std::net::SocketAddr::V4(local), std::net::SocketAddr::V4(peer)) = (local, peer) else {

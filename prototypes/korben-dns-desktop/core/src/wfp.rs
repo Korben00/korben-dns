@@ -1,0 +1,990 @@
+//! Persistent Windows Filtering Platform (WFP) lock for local DNS port 53.
+//!
+//! The sublayer and filter specifications live outside `#[cfg(windows)]` so
+//! GUID uniqueness, address scope, SDDL strings and weight ordering are
+//! verified by unit tests on every host platform.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+pub const DNS_PORT: u16 = 53;
+
+/// Fixed sublayer GUID for KORBEN DNS. Not tied to any WFP provider or
+/// Windows service name so BFE loads the persistent filters at boot.
+pub const SUBLAYER_KEY: u128 = 0x6b6f_7262_656e_444e_9353_7766_7073_7562;
+pub const SUBLAYER_NAME: &str = "KORBEN DNS";
+pub const SUBLAYER_DESCRIPTION: &str = "Restricts local DNS port 53 to KORBEN DNS";
+pub const SUBLAYER_WEIGHT: u16 = 0xFF00;
+
+pub const WEIGHT_PERMIT: u8 = 12;
+pub const WEIGHT_BLOCK: u8 = 8;
+
+/// Permit only LocalService (combined with `ALE_APP_ID == unbound.exe`).
+/// `O:SYG:SY` satisfies `SeAccessCheck`'s owner/group requirement without
+/// granting `FWP_ACTRL_MATCH_FILTER` (`CC`) to SYSTEM.
+pub const LOCAL_SERVICE_USER_SDDL: &str = "O:SYG:SYD:(A;;CC;;;LS)";
+
+/// Match non-service accounts (interactive users, AppContainers and LPAC) while
+/// explicitly excluding SYSTEM, LocalService and NetworkService so services
+/// such as Hyper-V or Internet Connection Sharing can still wildcard-bind.
+pub const NON_SERVICE_USER_SDDL: &str =
+    "O:SYG:SYD:(D;;CC;;;SY)(D;;CC;;;LS)(D;;CC;;;NS)(A;;CC;;;WD)(A;;CC;;;AC)(A;;CC;;;S-1-15-2-2)";
+
+pub const IPV4_LOOPBACK: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
+pub const IPV4_EXACT_MASK: u32 = 0xFFFF_FFFF;
+pub const IPV6_LOOPBACK: Ipv6Addr = Ipv6Addr::LOCALHOST;
+pub const IPV6_MAPPED_LOOPBACK: Ipv6Addr = Ipv6Addr::new(0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001);
+pub const IPV6_EXACT_PREFIX: u8 = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    AleResourceAssignmentV4,
+    AleResourceAssignmentV6,
+    AleAuthRecvAcceptV4,
+    AleAuthRecvAcceptV6,
+    AleAuthListenV4,
+    AleAuthListenV6,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Permit,
+    Block,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleKind {
+    /// Permit installed `unbound.exe` running as `LocalService` on local port 53.
+    PermitUnboundLocalService,
+    /// Block exact IPv4 `127.0.0.1/32` on local port 53.
+    BlockIpv4Exact(Ipv4Addr),
+    /// Block exact IPv6 `/128` (`::1` or `::ffff:127.0.0.1`) on local port 53.
+    BlockIpv6Exact(Ipv6Addr),
+    /// Block wildcard bind (`0.0.0.0:53` or `[::]:53`) for non-service accounts.
+    BlockWildcardNonService,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilterSpec {
+    pub key: u128,
+    pub name: &'static str,
+    pub layer: Layer,
+    pub action: Action,
+    pub weight: u8,
+    pub kind: RuleKind,
+}
+
+pub const FILTER_SPECS: &[FilterSpec] = &[
+    // ALE_RESOURCE_ASSIGNMENT_V4
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0001_0000_0001,
+        name: "KORBEN DNS Permit Unbound Bind V4",
+        layer: Layer::AleResourceAssignmentV4,
+        action: Action::Permit,
+        weight: WEIGHT_PERMIT,
+        kind: RuleKind::PermitUnboundLocalService,
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0001_0000_0002,
+        name: "KORBEN DNS Block Loopback Bind V4",
+        layer: Layer::AleResourceAssignmentV4,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockIpv4Exact(IPV4_LOOPBACK),
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0001_0000_0003,
+        name: "KORBEN DNS Block Wildcard Bind V4",
+        layer: Layer::AleResourceAssignmentV4,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockWildcardNonService,
+    },
+    // ALE_RESOURCE_ASSIGNMENT_V6
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0002_0000_0001,
+        name: "KORBEN DNS Permit Unbound Bind V6",
+        layer: Layer::AleResourceAssignmentV6,
+        action: Action::Permit,
+        weight: WEIGHT_PERMIT,
+        kind: RuleKind::PermitUnboundLocalService,
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0002_0000_0002,
+        name: "KORBEN DNS Block Loopback Bind V6",
+        layer: Layer::AleResourceAssignmentV6,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockIpv6Exact(IPV6_LOOPBACK),
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0002_0000_0003,
+        name: "KORBEN DNS Block Mapped Loopback Bind V6",
+        layer: Layer::AleResourceAssignmentV6,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockIpv6Exact(IPV6_MAPPED_LOOPBACK),
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0002_0000_0004,
+        name: "KORBEN DNS Block Wildcard Bind V6",
+        layer: Layer::AleResourceAssignmentV6,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockWildcardNonService,
+    },
+    // ALE_AUTH_RECV_ACCEPT_V4
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0003_0000_0001,
+        name: "KORBEN DNS Permit Unbound RecvAccept V4",
+        layer: Layer::AleAuthRecvAcceptV4,
+        action: Action::Permit,
+        weight: WEIGHT_PERMIT,
+        kind: RuleKind::PermitUnboundLocalService,
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0003_0000_0002,
+        name: "KORBEN DNS Block Loopback RecvAccept V4",
+        layer: Layer::AleAuthRecvAcceptV4,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockIpv4Exact(IPV4_LOOPBACK),
+    },
+    // ALE_AUTH_RECV_ACCEPT_V6
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0004_0000_0001,
+        name: "KORBEN DNS Permit Unbound RecvAccept V6",
+        layer: Layer::AleAuthRecvAcceptV6,
+        action: Action::Permit,
+        weight: WEIGHT_PERMIT,
+        kind: RuleKind::PermitUnboundLocalService,
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0004_0000_0002,
+        name: "KORBEN DNS Block Loopback RecvAccept V6",
+        layer: Layer::AleAuthRecvAcceptV6,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockIpv6Exact(IPV6_LOOPBACK),
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0004_0000_0003,
+        name: "KORBEN DNS Block Mapped Loopback RecvAccept V6",
+        layer: Layer::AleAuthRecvAcceptV6,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockIpv6Exact(IPV6_MAPPED_LOOPBACK),
+    },
+    // ALE_AUTH_LISTEN_V4
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0005_0000_0001,
+        name: "KORBEN DNS Permit Unbound Listen V4",
+        layer: Layer::AleAuthListenV4,
+        action: Action::Permit,
+        weight: WEIGHT_PERMIT,
+        kind: RuleKind::PermitUnboundLocalService,
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0005_0000_0002,
+        name: "KORBEN DNS Block Loopback Listen V4",
+        layer: Layer::AleAuthListenV4,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockIpv4Exact(IPV4_LOOPBACK),
+    },
+    // ALE_AUTH_LISTEN_V6
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0006_0000_0001,
+        name: "KORBEN DNS Permit Unbound Listen V6",
+        layer: Layer::AleAuthListenV6,
+        action: Action::Permit,
+        weight: WEIGHT_PERMIT,
+        kind: RuleKind::PermitUnboundLocalService,
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0006_0000_0002,
+        name: "KORBEN DNS Block Loopback Listen V6",
+        layer: Layer::AleAuthListenV6,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockIpv6Exact(IPV6_LOOPBACK),
+    },
+    FilterSpec {
+        key: 0x6b6f_7262_656e_444e_9353_0006_0000_0003,
+        name: "KORBEN DNS Block Mapped Loopback Listen V6",
+        layer: Layer::AleAuthListenV6,
+        action: Action::Block,
+        weight: WEIGHT_BLOCK,
+        kind: RuleKind::BlockIpv6Exact(IPV6_MAPPED_LOOPBACK),
+    },
+];
+
+/// Host-byte-order representation expected by `FWP_V4_ADDR_AND_MASK`.
+pub fn ipv4_host_order(ip: Ipv4Addr) -> u32 {
+    u32::from(ip)
+}
+
+/// Whether a local socket `(addr, port)` conflicts with KORBEN DNS's port 53
+/// loopback listeners, including wildcard binds (`0.0.0.0:53`, `[::]:53`) and
+/// IPv4-mapped IPv6 loopback (`[::ffff:127.0.0.1]:53`), while leaving distinct
+/// loopback addresses such as `127.0.2.2` (Cloudflare WARP) untouched.
+pub fn conflicts_with_local_dns(addr: IpAddr, port: u16, target_port: u16) -> bool {
+    if port != target_port {
+        return false;
+    }
+    match addr {
+        IpAddr::V4(ip) => ip == IPV4_LOOPBACK || ip.is_unspecified(),
+        IpAddr::V6(ip) => {
+            ip == IPV6_LOOPBACK || ip.is_unspecified() || ip == IPV6_MAPPED_LOOPBACK
+        }
+    }
+}
+
+/// Whether `ip` is matched by one of our exact WFP loopback block filters.
+pub fn blocked_exact_address(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(ip) => (ipv4_host_order(ip) & IPV4_EXACT_MASK) == ipv4_host_order(IPV4_LOOPBACK),
+        IpAddr::V6(ip) => ip == IPV6_LOOPBACK || ip == IPV6_MAPPED_LOOPBACK,
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use crate::{os::windows::wide, Result};
+    use std::{ffi::c_void, path::Path};
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::{
+        Foundation::{
+            LocalFree, ERROR_SUCCESS, FWP_E_FILTER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
+        },
+        NetworkManagement::WindowsFilteringPlatform::*,
+        Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        Security::PSECURITY_DESCRIPTOR,
+        System::Rpc::RPC_C_AUTHN_DEFAULT,
+    };
+
+    const SDDL_REVISION_1: u32 = 1;
+
+    fn to_guid(value: u128) -> GUID {
+        GUID::from_u128(value)
+    }
+
+    fn guid_eq(a: &GUID, b: &GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    impl Layer {
+        fn guid(self) -> GUID {
+            match self {
+                Self::AleResourceAssignmentV4 => FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4,
+                Self::AleResourceAssignmentV6 => FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6,
+                Self::AleAuthRecvAcceptV4 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                Self::AleAuthRecvAcceptV6 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                Self::AleAuthListenV4 => FWPM_LAYER_ALE_AUTH_LISTEN_V4,
+                Self::AleAuthListenV6 => FWPM_LAYER_ALE_AUTH_LISTEN_V6,
+            }
+        }
+    }
+
+    struct WfpEngine(HANDLE);
+    impl WfpEngine {
+        fn open() -> Result<Self> {
+            let mut handle: HANDLE = std::ptr::null_mut();
+            let code = unsafe {
+                FwpmEngineOpen0(
+                    std::ptr::null(),
+                    RPC_C_AUTHN_DEFAULT as u32,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut handle,
+                )
+            };
+            if code != ERROR_SUCCESS || handle.is_null() {
+                return Err(format!("WFP engine open failed (0x{code:08x})"));
+            }
+            Ok(Self(handle))
+        }
+        fn handle(&self) -> HANDLE {
+            self.0
+        }
+    }
+    impl Drop for WfpEngine {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    FwpmEngineClose0(self.0);
+                }
+            }
+        }
+    }
+
+    struct WfpTransaction<'a> {
+        engine: &'a WfpEngine,
+        active: bool,
+    }
+    impl<'a> WfpTransaction<'a> {
+        fn begin(engine: &'a WfpEngine) -> Result<Self> {
+            let code = unsafe { FwpmTransactionBegin0(engine.handle(), 0) };
+            if code != ERROR_SUCCESS {
+                return Err(format!("WFP transaction begin failed (0x{code:08x})"));
+            }
+            Ok(Self {
+                engine,
+                active: true,
+            })
+        }
+        fn commit(mut self) -> Result<()> {
+            let code = unsafe { FwpmTransactionCommit0(self.engine.handle()) };
+            self.active = false;
+            if code != ERROR_SUCCESS {
+                unsafe {
+                    FwpmTransactionAbort0(self.engine.handle());
+                }
+                return Err(format!("WFP transaction commit failed (0x{code:08x})"));
+            }
+            Ok(())
+        }
+    }
+    impl Drop for WfpTransaction<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    FwpmTransactionAbort0(self.engine.handle());
+                }
+            }
+        }
+    }
+
+    struct WfpPtr<T>(*mut T);
+    impl<T> WfpPtr<T> {
+        fn as_ptr(&self) -> *mut T {
+            self.0
+        }
+    }
+    impl<T> Drop for WfpPtr<T> {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                let mut ptr: *mut c_void = self.0.cast();
+                unsafe {
+                    FwpmFreeMemory0(&mut ptr);
+                }
+            }
+        }
+    }
+
+    struct WfpEnumHandle<'a> {
+        engine: &'a WfpEngine,
+        handle: HANDLE,
+    }
+    impl<'a> WfpEnumHandle<'a> {
+        fn create(engine: &'a WfpEngine) -> Result<Self> {
+            let mut handle: HANDLE = std::ptr::null_mut();
+            let code = unsafe {
+                FwpmFilterCreateEnumHandle0(engine.handle(), std::ptr::null(), &mut handle)
+            };
+            if code != ERROR_SUCCESS || handle.is_null() {
+                return Err(format!("WFP filter enum handle failed (0x{code:08x})"));
+            }
+            Ok(Self { engine, handle })
+        }
+    }
+    impl Drop for WfpEnumHandle<'_> {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    FwpmFilterDestroyEnumHandle0(self.engine.handle(), self.handle);
+                }
+            }
+        }
+    }
+
+    struct LocalSd {
+        ptr: PSECURITY_DESCRIPTOR,
+        size: u32,
+    }
+    impl LocalSd {
+        fn from_sddl(sddl: &str) -> Result<Self> {
+            let wide_sddl = wide(sddl);
+            let mut ptr: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let mut size: u32 = 0;
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide_sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut ptr,
+                    &mut size,
+                )
+            };
+            if ok == 0 || ptr.is_null() || size == 0 {
+                return Err(format!(
+                    "WFP security descriptor conversion failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self { ptr, size })
+        }
+        fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.size as usize) }
+        }
+        fn as_blob(&self) -> FWP_BYTE_BLOB {
+            FWP_BYTE_BLOB {
+                size: self.size,
+                data: self.ptr.cast::<u8>(),
+            }
+        }
+    }
+    impl Drop for LocalSd {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    LocalFree(self.ptr.cast());
+                }
+            }
+        }
+    }
+
+    fn app_id_from_path(unbound_path: &Path) -> Result<WfpPtr<FWP_BYTE_BLOB>> {
+        let canonical = dunce::canonicalize(unbound_path).unwrap_or_else(|_| unbound_path.to_path_buf());
+        let wide_path = wide(&canonical.to_string_lossy());
+        let mut blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+        let code = unsafe { FwpmGetAppIdFromFileName0(wide_path.as_ptr(), &mut blob) };
+        if code != ERROR_SUCCESS || blob.is_null() {
+            return Err(format!(
+                "WFP app ID lookup failed for {} (0x{code:08x})",
+                canonical.display()
+            ));
+        }
+        Ok(WfpPtr(blob))
+    }
+
+    fn blob_slice<'a>(blob: *const FWP_BYTE_BLOB) -> Option<&'a [u8]> {
+        if blob.is_null() {
+            return None;
+        }
+        unsafe {
+            let b = &*blob;
+            if b.size == 0 || b.data.is_null() {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(b.data, b.size as usize))
+        }
+    }
+
+    fn delete_sublayer_filters(engine: &WfpEngine) -> Result<()> {
+        let sublayer = to_guid(SUBLAYER_KEY);
+        // Delete known keys directly first.
+        for spec in FILTER_SPECS {
+            let key = to_guid(spec.key);
+            let code = unsafe { FwpmFilterDeleteByKey0(engine.handle(), &key) };
+            if code != ERROR_SUCCESS && code != FWP_E_FILTER_NOT_FOUND as u32 {
+                return Err(format!("WFP filter delete failed (0x{code:08x})"));
+            }
+        }
+        // Also enumerate and remove any remaining filters attached to our sublayer
+        // (handles filters left behind by an earlier or newer version).
+        let enumerator = WfpEnumHandle::create(engine)?;
+        let mut ids = Vec::new();
+        loop {
+            let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
+            let mut returned: u32 = 0;
+            let code = unsafe {
+                FwpmFilterEnum0(
+                    engine.handle(),
+                    enumerator.handle,
+                    128,
+                    &mut entries,
+                    &mut returned,
+                )
+            };
+            if code != ERROR_SUCCESS {
+                return Err(format!("WFP filter enumeration failed (0x{code:08x})"));
+            }
+            let _guard = WfpPtr(entries);
+            if returned == 0 || entries.is_null() {
+                break;
+            }
+            for i in 0..returned as usize {
+                let filter = unsafe { *entries.add(i) };
+                if !filter.is_null() && unsafe { guid_eq(&(*filter).subLayerKey, &sublayer) } {
+                    ids.push(unsafe { (*filter).filterId });
+                }
+            }
+        }
+        drop(enumerator);
+        for id in ids {
+            let code = unsafe { FwpmFilterDeleteById0(engine.handle(), id) };
+            if code != ERROR_SUCCESS && code != FWP_E_FILTER_NOT_FOUND as u32 {
+                return Err(format!("WFP filter delete by ID failed (0x{code:08x})"));
+            }
+        }
+        Ok(())
+    }
+
+    fn add_sublayer(engine: &WfpEngine) -> Result<()> {
+        let mut name = wide(SUBLAYER_NAME);
+        let mut description = wide(SUBLAYER_DESCRIPTION);
+        let sublayer = FWPM_SUBLAYER0 {
+            subLayerKey: to_guid(SUBLAYER_KEY),
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: name.as_mut_ptr(),
+                description: description.as_mut_ptr(),
+            },
+            flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
+            providerKey: std::ptr::null_mut(),
+            providerData: FWP_BYTE_BLOB {
+                size: 0,
+                data: std::ptr::null_mut(),
+            },
+            weight: SUBLAYER_WEIGHT,
+        };
+        let code = unsafe { FwpmSubLayerAdd0(engine.handle(), &sublayer, std::ptr::null_mut()) };
+        if code != ERROR_SUCCESS {
+            return Err(format!("WFP sublayer add failed (0x{code:08x})"));
+        }
+        Ok(())
+    }
+
+    fn add_filter(
+        engine: &WfpEngine,
+        spec: &FilterSpec,
+        app_id: *mut FWP_BYTE_BLOB,
+        local_service_sd: &LocalSd,
+        non_service_sd: &LocalSd,
+    ) -> Result<()> {
+        let mut name = wide(spec.name);
+        let mut description = wide(SUBLAYER_DESCRIPTION);
+        let mut v4_mask = FWP_V4_ADDR_AND_MASK {
+            addr: 0,
+            mask: IPV4_EXACT_MASK,
+        };
+        let mut v6_mask = FWP_V6_ADDR_AND_MASK {
+            addr: [0u8; 16],
+            prefixLength: IPV6_EXACT_PREFIX,
+        };
+        let mut sd_blob: FWP_BYTE_BLOB;
+
+        let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(3);
+        conditions.push(FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_IP_LOCAL_PORT,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT16,
+                Anonymous: FWP_CONDITION_VALUE0_0 { uint16: DNS_PORT },
+            },
+        });
+
+        match spec.kind {
+            RuleKind::PermitUnboundLocalService => {
+                sd_blob = local_service_sd.as_blob();
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_ALE_APP_ID,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_BYTE_BLOB_TYPE,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
+                    },
+                });
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_ALE_USER_ID,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_SECURITY_DESCRIPTOR_TYPE,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { sd: &mut sd_blob },
+                    },
+                });
+            }
+            RuleKind::BlockIpv4Exact(ip) => {
+                v4_mask.addr = ipv4_host_order(ip);
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_LOCAL_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V4_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v4AddrMask: &mut v4_mask,
+                        },
+                    },
+                });
+            }
+            RuleKind::BlockIpv6Exact(ip) => {
+                v6_mask.addr = ip.octets();
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_LOCAL_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V6_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: &mut v6_mask,
+                        },
+                    },
+                });
+            }
+            RuleKind::BlockWildcardNonService => {
+                sd_blob = non_service_sd.as_blob();
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_FLAGS,
+                    matchType: FWP_MATCH_FLAGS_ALL_SET,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT32,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            uint32: FWP_CONDITION_FLAG_IS_WILDCARD_BIND,
+                        },
+                    },
+                });
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_ALE_USER_ID,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_SECURITY_DESCRIPTOR_TYPE,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { sd: &mut sd_blob },
+                    },
+                });
+            }
+        }
+
+        let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
+        filter.filterKey = to_guid(spec.key);
+        filter.displayData = FWPM_DISPLAY_DATA0 {
+            name: name.as_mut_ptr(),
+            description: description.as_mut_ptr(),
+        };
+        filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
+        filter.providerKey = std::ptr::null_mut();
+        filter.layerKey = spec.layer.guid();
+        filter.subLayerKey = to_guid(SUBLAYER_KEY);
+        filter.weight = FWP_VALUE0 {
+            r#type: FWP_UINT8,
+            Anonymous: FWP_VALUE0_0 { uint8: spec.weight },
+        };
+        filter.numFilterConditions = conditions.len() as u32;
+        filter.filterCondition = conditions.as_mut_ptr();
+        filter.action.r#type = match spec.action {
+            Action::Permit => FWP_ACTION_PERMIT,
+            Action::Block => FWP_ACTION_BLOCK,
+        };
+
+        let mut filter_id: u64 = 0;
+        let code = unsafe {
+            FwpmFilterAdd0(
+                engine.handle(),
+                &filter,
+                std::ptr::null_mut(),
+                &mut filter_id,
+            )
+        };
+        if code != ERROR_SUCCESS {
+            return Err(format!(
+                "WFP filter add failed for '{}' (0x{code:08x})",
+                spec.name
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_in_engine(
+        engine: &WfpEngine,
+        app_id: *const FWP_BYTE_BLOB,
+        local_service_sd: &LocalSd,
+        non_service_sd: &LocalSd,
+    ) -> Result<()> {
+        let sublayer_key = to_guid(SUBLAYER_KEY);
+        let mut raw_sublayer: *mut FWPM_SUBLAYER0 = std::ptr::null_mut();
+        let code = unsafe {
+            FwpmSubLayerGetByKey0(engine.handle(), &sublayer_key, &mut raw_sublayer)
+        };
+        if code != ERROR_SUCCESS || raw_sublayer.is_null() {
+            return Err(format!("WFP sublayer missing (0x{code:08x})"));
+        }
+        let sublayer_guard = WfpPtr(raw_sublayer);
+        let sublayer = unsafe { &*sublayer_guard.as_ptr() };
+        if (sublayer.flags & FWPM_SUBLAYER_FLAG_PERSISTENT) == 0
+            || !sublayer.providerKey.is_null()
+            || sublayer.weight != SUBLAYER_WEIGHT
+        {
+            return Err("WFP sublayer configuration drifted".into());
+        }
+
+        let expected_app_bytes =
+            blob_slice(app_id).ok_or_else(|| "WFP expected app ID is empty".to_owned())?;
+
+        for spec in FILTER_SPECS {
+            let key = to_guid(spec.key);
+            let mut raw_filter: *mut FWPM_FILTER0 = std::ptr::null_mut();
+            let code = unsafe { FwpmFilterGetByKey0(engine.handle(), &key, &mut raw_filter) };
+            if code != ERROR_SUCCESS || raw_filter.is_null() {
+                return Err(format!("WFP filter '{}' missing (0x{code:08x})", spec.name));
+            }
+            let filter_guard = WfpPtr(raw_filter);
+            let filter = unsafe { &*filter_guard.as_ptr() };
+
+            let expected_action = match spec.action {
+                Action::Permit => FWP_ACTION_PERMIT,
+                Action::Block => FWP_ACTION_BLOCK,
+            };
+            let weight_matches = filter.weight.r#type == FWP_UINT8
+                && unsafe { filter.weight.Anonymous.uint8 } == spec.weight;
+            if !guid_eq(&filter.subLayerKey, &sublayer_key)
+                || !guid_eq(&filter.layerKey, &spec.layer.guid())
+                || (filter.flags & FWPM_FILTER_FLAG_PERSISTENT) == 0
+                || filter.action.r#type != expected_action
+                || !weight_matches
+            {
+                return Err(format!("WFP filter '{}' properties drifted", spec.name));
+            }
+
+            let conditions = if filter.numFilterConditions == 0 || filter.filterCondition.is_null()
+            {
+                &[][..]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        filter.filterCondition,
+                        filter.numFilterConditions as usize,
+                    )
+                }
+            };
+            let has_port = conditions.iter().any(|c| {
+                guid_eq(&c.fieldKey, &FWPM_CONDITION_IP_LOCAL_PORT)
+                    && c.matchType == FWP_MATCH_EQUAL
+                    && c.conditionValue.r#type == FWP_UINT16
+                    && unsafe { c.conditionValue.Anonymous.uint16 } == DNS_PORT
+            });
+            if !has_port {
+                return Err(format!("WFP filter '{}' missing port 53 condition", spec.name));
+            }
+
+            let matches_kind = match spec.kind {
+                RuleKind::PermitUnboundLocalService => {
+                    conditions.len() == 3
+                        && conditions.iter().any(|c| {
+                            guid_eq(&c.fieldKey, &FWPM_CONDITION_ALE_APP_ID)
+                                && c.matchType == FWP_MATCH_EQUAL
+                                && c.conditionValue.r#type == FWP_BYTE_BLOB_TYPE
+                                && blob_slice(unsafe { c.conditionValue.Anonymous.byteBlob })
+                                    == Some(expected_app_bytes)
+                        })
+                        && conditions.iter().any(|c| {
+                            guid_eq(&c.fieldKey, &FWPM_CONDITION_ALE_USER_ID)
+                                && c.matchType == FWP_MATCH_EQUAL
+                                && c.conditionValue.r#type == FWP_SECURITY_DESCRIPTOR_TYPE
+                                && blob_slice(unsafe { c.conditionValue.Anonymous.sd })
+                                    == Some(local_service_sd.as_slice())
+                        })
+                }
+                RuleKind::BlockIpv4Exact(ip) => {
+                    conditions.len() == 2
+                        && conditions.iter().any(|c| {
+                            guid_eq(&c.fieldKey, &FWPM_CONDITION_IP_LOCAL_ADDRESS)
+                                && c.matchType == FWP_MATCH_EQUAL
+                                && c.conditionValue.r#type == FWP_V4_ADDR_MASK
+                                && unsafe {
+                                    let m = c.conditionValue.Anonymous.v4AddrMask;
+                                    !m.is_null()
+                                        && (*m).addr == ipv4_host_order(ip)
+                                        && (*m).mask == IPV4_EXACT_MASK
+                                }
+                        })
+                }
+                RuleKind::BlockIpv6Exact(ip) => {
+                    conditions.len() == 2
+                        && conditions.iter().any(|c| {
+                            guid_eq(&c.fieldKey, &FWPM_CONDITION_IP_LOCAL_ADDRESS)
+                                && c.matchType == FWP_MATCH_EQUAL
+                                && c.conditionValue.r#type == FWP_V6_ADDR_MASK
+                                && unsafe {
+                                    let m = c.conditionValue.Anonymous.v6AddrMask;
+                                    !m.is_null()
+                                        && (*m).addr == ip.octets()
+                                        && (*m).prefixLength == IPV6_EXACT_PREFIX
+                                }
+                        })
+                }
+                RuleKind::BlockWildcardNonService => {
+                    conditions.len() == 3
+                        && conditions.iter().any(|c| {
+                            guid_eq(&c.fieldKey, &FWPM_CONDITION_FLAGS)
+                                && c.matchType == FWP_MATCH_FLAGS_ALL_SET
+                                && c.conditionValue.r#type == FWP_UINT32
+                                && unsafe { c.conditionValue.Anonymous.uint32 }
+                                    == FWP_CONDITION_FLAG_IS_WILDCARD_BIND
+                        })
+                        && conditions.iter().any(|c| {
+                            guid_eq(&c.fieldKey, &FWPM_CONDITION_ALE_USER_ID)
+                                && c.matchType == FWP_MATCH_EQUAL
+                                && c.conditionValue.r#type == FWP_SECURITY_DESCRIPTOR_TYPE
+                                && blob_slice(unsafe { c.conditionValue.Anonymous.sd })
+                                    == Some(non_service_sd.as_slice())
+                        })
+                }
+            };
+            if !matches_kind {
+                return Err(format!("WFP filter '{}' conditions drifted", spec.name));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ensure(unbound_path: &Path) -> Result<()> {
+        let engine = WfpEngine::open()?;
+        let app_id = app_id_from_path(unbound_path)?;
+        let local_service_sd = LocalSd::from_sddl(LOCAL_SERVICE_USER_SDDL)?;
+        let non_service_sd = LocalSd::from_sddl(NON_SERVICE_USER_SDDL)?;
+
+        if verify_in_engine(&engine, app_id.as_ptr(), &local_service_sd, &non_service_sd).is_ok() {
+            return Ok(());
+        }
+
+        let tx = WfpTransaction::begin(&engine)?;
+        delete_sublayer_filters(&engine)?;
+        let sublayer_key = to_guid(SUBLAYER_KEY);
+        let code = unsafe { FwpmSubLayerDeleteByKey0(engine.handle(), &sublayer_key) };
+        if code != ERROR_SUCCESS && code != FWP_E_SUBLAYER_NOT_FOUND as u32 {
+            return Err(format!("WFP sublayer delete failed (0x{code:08x})"));
+        }
+        add_sublayer(&engine)?;
+        for spec in FILTER_SPECS {
+            add_filter(
+                &engine,
+                spec,
+                app_id.as_ptr(),
+                &local_service_sd,
+                &non_service_sd,
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn remove() -> Result<()> {
+        let engine = WfpEngine::open()?;
+        let tx = WfpTransaction::begin(&engine)?;
+        delete_sublayer_filters(&engine)?;
+        let sublayer_key = to_guid(SUBLAYER_KEY);
+        let code = unsafe { FwpmSubLayerDeleteByKey0(engine.handle(), &sublayer_key) };
+        if code != ERROR_SUCCESS && code != FWP_E_SUBLAYER_NOT_FOUND as u32 {
+            return Err(format!("WFP sublayer delete failed (0x{code:08x})"));
+        }
+        tx.commit()
+    }
+
+    pub fn verify(unbound_path: &Path) -> Result<()> {
+        let engine = WfpEngine::open()?;
+        let app_id = app_id_from_path(unbound_path)?;
+        let local_service_sd = LocalSd::from_sddl(LOCAL_SERVICE_USER_SDDL)?;
+        let non_service_sd = LocalSd::from_sddl(NON_SERVICE_USER_SDDL)?;
+        verify_in_engine(&engine, app_id.as_ptr(), &local_service_sd, &non_service_sd)
+    }
+}
+
+#[cfg(windows)]
+pub use platform::{ensure, remove, verify};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn guids_are_fixed_nonzero_and_unique() {
+        let mut keys = HashSet::new();
+        assert_ne!(SUBLAYER_KEY, 0);
+        assert!(keys.insert(SUBLAYER_KEY));
+        assert_eq!(FILTER_SPECS.len(), 17);
+        for spec in FILTER_SPECS {
+            assert_ne!(spec.key, 0);
+            assert!(keys.insert(spec.key), "duplicate WFP key for {}", spec.name);
+        }
+    }
+
+    #[test]
+    fn exact_loopback_scope_excludes_cloudflare_warp_and_other_loopbacks() {
+        assert_eq!(ipv4_host_order(IPV4_LOOPBACK), 0x7F00_0001);
+        assert!(blocked_exact_address(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(blocked_exact_address(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(blocked_exact_address(IpAddr::V6(IPV6_MAPPED_LOOPBACK)));
+        // Cloudflare WARP uses 127.0.2.2 / 127.0.2.3 and must never be blocked.
+        for allowed in [
+            IpAddr::V4(Ipv4Addr::new(127, 0, 2, 2)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 2, 3)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("::ffff:127.0.2.2".parse().unwrap()),
+        ] {
+            assert!(!blocked_exact_address(allowed), "{allowed} should not be matched");
+        }
+    }
+
+    #[test]
+    fn port_conflict_detection_covers_exact_loopbacks_and_wildcards_without_warp() {
+        for addr in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(conflicts_with_local_dns(ip, 53, 53), "{addr}:53 must conflict");
+            assert!(!conflicts_with_local_dns(ip, 5353, 53), "{addr}:5353 must not conflict");
+        }
+        for addr in ["127.0.2.2", "127.0.2.3", "192.168.1.10", "fe80::1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!conflicts_with_local_dns(ip, 53, 53), "{addr}:53 must not conflict");
+        }
+    }
+
+    #[test]
+    fn every_layer_has_higher_weight_permit_and_exact_blocks_plus_wildcard_non_service_guards() {
+        assert!(WEIGHT_PERMIT > WEIGHT_BLOCK);
+        assert!(LOCAL_SERVICE_USER_SDDL.contains("D:(A;;CC;;;LS)"));
+        assert!(NON_SERVICE_USER_SDDL
+            .contains("D:(D;;CC;;;SY)(D;;CC;;;LS)(D;;CC;;;NS)(A;;CC;;;WD)(A;;CC;;;AC)"));
+
+        let layers = [
+            Layer::AleResourceAssignmentV4,
+            Layer::AleResourceAssignmentV6,
+            Layer::AleAuthRecvAcceptV4,
+            Layer::AleAuthRecvAcceptV6,
+            Layer::AleAuthListenV4,
+            Layer::AleAuthListenV6,
+        ];
+        for layer in layers {
+            let rules: Vec<&FilterSpec> = FILTER_SPECS.iter().filter(|s| s.layer == layer).collect();
+            assert!(
+                rules.iter().any(|r| r.action == Action::Permit
+                    && r.weight == WEIGHT_PERMIT
+                    && r.kind == RuleKind::PermitUnboundLocalService),
+                "missing permit rule on {layer:?}"
+            );
+            match layer {
+                Layer::AleResourceAssignmentV4
+                | Layer::AleAuthRecvAcceptV4
+                | Layer::AleAuthListenV4 => {
+                    assert!(rules.iter().any(|r| r.action == Action::Block
+                        && r.weight == WEIGHT_BLOCK
+                        && r.kind == RuleKind::BlockIpv4Exact(IPV4_LOOPBACK)));
+                }
+                Layer::AleResourceAssignmentV6
+                | Layer::AleAuthRecvAcceptV6
+                | Layer::AleAuthListenV6 => {
+                    assert!(rules.iter().any(|r| r.action == Action::Block
+                        && r.weight == WEIGHT_BLOCK
+                        && r.kind == RuleKind::BlockIpv6Exact(IPV6_LOOPBACK)));
+                    assert!(rules.iter().any(|r| r.action == Action::Block
+                        && r.weight == WEIGHT_BLOCK
+                        && r.kind == RuleKind::BlockIpv6Exact(IPV6_MAPPED_LOOPBACK)));
+                }
+            }
+            let has_wildcard = rules.iter().any(|r| {
+                r.action == Action::Block
+                    && r.weight == WEIGHT_BLOCK
+                    && r.kind == RuleKind::BlockWildcardNonService
+            });
+            let expects_wildcard = matches!(
+                layer,
+                Layer::AleResourceAssignmentV4 | Layer::AleResourceAssignmentV6
+            );
+            assert_eq!(has_wildcard, expects_wildcard, "wildcard rule mismatch on {layer:?}");
+        }
+    }
+}

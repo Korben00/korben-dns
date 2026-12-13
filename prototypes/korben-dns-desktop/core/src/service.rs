@@ -65,30 +65,68 @@ pub(crate) fn local_crl(pem: &[u8]) -> Result<Option<Vec<u8>>> {
     }
     Ok(settings.crl_der)
 }
+fn parse_public_settings(data: &[u8]) -> Option<PublicSettings> {
+    let settings: PublicSettings = serde_json::from_slice(data).ok()?;
+    os::validate_owner(&settings.owner).then_some(settings)
+}
 pub fn installation_missing() -> Result<bool> {
-    match fs::symlink_metadata(public_marker()) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.to_string()),
-        Ok(_) => public_settings()
-            .map(|_| false)
-            .ok_or_else(|| "Invalid installation marker".into()),
+    #[cfg(windows)]
+    {
+        match os::windows::read_registry_marker() {
+            os::windows::RegistryMarker::Present(data) => parse_public_settings(&data)
+                .map(|_| false)
+                .ok_or_else(|| "Invalid installation marker".into()),
+            os::windows::RegistryMarker::Invalid(error) => Err(error),
+            os::windows::RegistryMarker::KeyAbsent => {
+                // Migration fallback (0.8.18 / 0.8.19): read-only legacy file.
+                let legacy = public_marker();
+                match fs::symlink_metadata(&legacy) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                    Err(error) => Err(error.to_string()),
+                    // Ignore an untrusted legacy file placed in ProgramData by
+                    // an unprivileged user so it cannot block remove-package;
+                    // reject corrupt JSON only on a trusted SY/BA marker.
+                    Ok(_) => match read_trusted_windows_file(&legacy, 4096) {
+                        Ok(data) => parse_public_settings(&data)
+                            .map(|_| false)
+                            .ok_or_else(|| "Invalid installation marker".into()),
+                        Err(_) => Ok(true),
+                    },
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match fs::symlink_metadata(public_marker()) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error.to_string()),
+            Ok(_) => public_settings()
+                .map(|_| false)
+                .ok_or_else(|| "Invalid installation marker".into()),
+        }
     }
 }
 fn public_settings() -> Option<PublicSettings> {
-    let path = public_marker();
     #[cfg(windows)]
-    let data = read_trusted_windows_file(&path, 4096).ok()?;
+    let data = match os::windows::read_registry_marker() {
+        os::windows::RegistryMarker::Present(data) => data,
+        os::windows::RegistryMarker::Invalid(_) => return None,
+        os::windows::RegistryMarker::KeyAbsent => {
+            read_trusted_windows_file(&public_marker(), 4096).ok()?
+        }
+    };
     #[cfg(unix)]
     let data = {
         use std::os::unix::fs::MetadataExt;
+        let path = public_marker();
         let m = fs::symlink_metadata(&path).ok()?;
         if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 {
             return None;
         }
         read_bounded(&path, 4096).ok()?
     };
-    let settings: PublicSettings = serde_json::from_slice(&data).ok()?;
-    os::validate_owner(&settings.owner).then_some(settings)
+    parse_public_settings(&data)
 }
 pub(crate) fn matches_local_ca(pem: &[u8]) -> bool {
     public_settings()
@@ -139,9 +177,15 @@ pub fn hint(owner: &str) -> Result<PathBuf> {
         Path::new("/run/korben-dns").join(format!("control-{owner}.json"))
     })
 }
-pub fn settings() -> Result<Settings> {
-    serde_json::from_slice(&read_bounded(&base().join("installation.json"), 4096)?)
+pub fn trusted_settings() -> Result<Settings> {
+    let state = base();
+    #[cfg(windows)]
+    os::windows::verify_trusted_state_dir(&state)?;
+    serde_json::from_slice(&read_bounded(&state.join("installation.json"), 4096)?)
         .map_err(|e| e.to_string())
+}
+pub fn settings() -> Result<Settings> {
+    trusted_settings()
 }
 pub fn call(request: &ipc::Request) -> Result<Value> {
     ipc::client(&hint(&os::owner()?)?, request)
@@ -389,18 +433,34 @@ pub fn install_with_intent(owner: &str, repair: bool, enabled: Option<bool>) -> 
     if !os::privileged() || !os::validate_owner(owner) {
         return Err("Administrator authorization is required".into());
     }
-    if let Ok(existing) = settings() {
+    #[cfg(windows)]
+    match os::windows::inspect_state_dir(&base()) {
+        os::windows::StateDirTrust::Trusted => {
+            if let Ok(existing) = trusted_settings() {
+                if existing.owner != owner {
+                    return Err("This resolver belongs to another user".into());
+                }
+                os::windows::stop_for_removal()?;
+            }
+        }
+        os::windows::StateDirTrust::Untrusted(_) => {
+            if os::windows::service_installed()? {
+                return Err(crate::STATE_ENTRY_BLOCKED.into());
+            }
+        }
+        os::windows::StateDirTrust::Blocked(_) => {
+            return Err(crate::STATE_ENTRY_BLOCKED.into());
+        }
+        os::windows::StateDirTrust::Missing => {}
+    }
+    #[cfg(not(windows))]
+    if let Ok(existing) = trusted_settings() {
         if existing.owner != owner {
             return Err("This resolver belongs to another user".into());
         }
-        #[cfg(not(windows))]
-        {
-            let _ = Command::new("/usr/bin/systemctl")
-                .args(["stop", "korben-dns.service"])
-                .status();
-        }
-        #[cfg(windows)]
-        os::windows::stop_for_removal()?;
+        let _ = Command::new("/usr/bin/systemctl")
+            .args(["stop", "korben-dns.service"])
+            .status();
     }
     let source = std::env::current_exe()
         .map_err(|e| e.to_string())?
@@ -435,7 +495,7 @@ pub fn install_with_intent(owner: &str, repair: bool, enabled: Option<bool>) -> 
     crate::set_mode(&p.state, 0o700)?;
     #[cfg(windows)]
     {
-        os::windows::prepare_state_dir(&p.state)?;
+        os::windows::claim_state_dir(&p.state)?;
     }
     #[cfg(unix)]
     {
@@ -502,6 +562,7 @@ pub fn install_with_intent(owner: &str, repair: bool, enabled: Option<bool>) -> 
     // while the first verified root copy is being downloaded.
     #[cfg(windows)]
     {
+        crate::wfp::ensure(&p.unbound())?;
         let executable = project().join("bin/dns-personnel.exe");
         os::windows::install_service(&executable, owner)?;
     }
@@ -553,10 +614,17 @@ pub fn run() -> Result<()> {
         return Err("The system controller must be started by the service manager".into());
     }
     let p = paths();
-    let settings = settings()?;
+    #[cfg(windows)]
+    os::windows::verify_trusted_state_dir(&p.state)?;
+    let settings = trusted_settings()?;
     prepare(&p)?;
     #[cfg(windows)]
-    publish_marker(&p, &settings.owner)?;
+    {
+        crate::wfp::ensure(&p.unbound())?;
+        if let Err(error) = publish_marker(&p, &settings.owner) {
+            eprintln!("Warning: could not refresh installation marker: {error}");
+        }
+    }
     sweep_captures(&p.state);
     #[cfg(unix)]
     {
@@ -646,7 +714,16 @@ pub fn restore_network() -> Result<Value> {
         return Err("Administrator authorization required".into());
     }
     let paths = paths();
-    restore_exclusive(&paths, || shutdown_for(&settings()?.owner), || os::network(&paths, "restore"))
+    #[cfg(windows)]
+    os::windows::verify_trusted_state_dir(&paths.state)?;
+    let result = restore_exclusive(
+        &paths,
+        || shutdown_for(&trusted_settings()?.owner),
+        || os::network(&paths, "restore"),
+    )?;
+    #[cfg(windows)]
+    crate::wfp::remove()?;
+    Ok(result)
 }
 fn restore_exclusive(
     paths: &Paths,
@@ -697,10 +774,15 @@ fn confirm_removal(state: &Path, result: &Value) -> Result<()> {
     Ok(())
 }
 pub fn uninstall(owner: &str) -> Result<()> {
-    if !os::privileged() || settings()?.owner != owner {
+    if !os::privileged() {
         return Err("Installation owner authorization is required".into());
     }
     let p = paths();
+    #[cfg(windows)]
+    os::windows::verify_trusted_state_dir(&p.state)?;
+    if trusted_settings()?.owner != owner {
+        return Err("Installation owner authorization is required".into());
+    }
     let control = hint(owner)?;
     #[cfg(windows)]
     os::windows::stop_for_removal()?;
@@ -716,7 +798,10 @@ pub fn uninstall(owner: &str) -> Result<()> {
     confirm_removal(&p.state, &os::network(&p, "restore")?)?;
     crate::trust::system(false)?;
     #[cfg(windows)]
-    os::windows::delete_service()?;
+    {
+        crate::wfp::remove()?;
+        os::windows::delete_service()?;
+    }
     #[cfg(unix)]
     {
         let _ = fs::remove_file("/etc/systemd/system/korben-dns.service");
@@ -727,7 +812,15 @@ pub fn uninstall(owner: &str) -> Result<()> {
     }
     let _ = fs::remove_file(control);
     let _ = fs::remove_file(p.state.join("installation.json"));
-    let _ = fs::remove_file(public_marker());
+    #[cfg(windows)]
+    {
+        let _ = os::windows::remove_registry_marker();
+        let _ = os::windows::remove_trusted_legacy_marker(&public_marker());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_file(public_marker());
+    }
     // Nothing of the installation outlives its removal: the keys of the local
     // CA, of the DoH server and of the control channel, the root copy, the
     // preferences and the logs go with it, as the macOS support folder does.
