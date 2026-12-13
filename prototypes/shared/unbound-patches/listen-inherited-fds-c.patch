@@ -1,0 +1,226 @@
+--- a/services/listen_dnsport.c
++++ b/services/listen_dnsport.c
+@@ -236,7 +236,89 @@
+ 	}
+ 	return s;
+ }
++#endif
++
++#ifndef USE_WINSOCK
++static int
++korben_get_inherited_fd(int family, int socktype, const struct sockaddr* addr,
++	socklen_t addrlen)
++{
++	const char* env = getenv("KORBEN_INHERITED_FDS");
++	const char* p;
++	int count = 0;
++
++	if(!env || !*env || !addr)
++		return -1;
++	p = env;
++	while(*p && count < 8) {
++		char* end = NULL;
++		long val;
++		int fd, stype = 0, matched = 0;
++		socklen_t slen = (socklen_t)sizeof(stype);
++		struct sockaddr_storage bound;
++		socklen_t blen = (socklen_t)sizeof(bound);
++
++		if(!isdigit((unsigned char)*p))
++			return -1;
++		errno = 0;
++		val = strtol(p, &end, 10);
++		if(end == p || errno != 0 || (*end != '\0' && *end != ','))
++			return -1;
++		p = (*end == ',') ? end + 1 : end;
++		count++;
++		if(val < 3 || val > INT_MAX)
++			continue;
++		fd = (int)val;
++		if(getsockopt(fd, SOL_SOCKET, SO_TYPE, (void*)&stype, &slen) != 0
++			|| stype != socktype)
++			continue;
++		memset(&bound, 0, sizeof(bound));
++		if(getsockname(fd, (struct sockaddr*)&bound, &blen) != 0
++			|| bound.ss_family != family)
++			continue;
++		if(family == AF_INET
++			&& addrlen >= (socklen_t)sizeof(struct sockaddr_in)
++			&& blen >= (socklen_t)sizeof(struct sockaddr_in)) {
++			const struct sockaddr_in* want =
++				(const struct sockaddr_in*)addr;
++			const struct sockaddr_in* got =
++				(const struct sockaddr_in*)&bound;
++			if(want->sin_port == got->sin_port
++				&& want->sin_addr.s_addr == got->sin_addr.s_addr)
++				matched = 1;
++#ifdef INET6
++		} else if(family == AF_INET6
++			&& addrlen >= (socklen_t)sizeof(struct sockaddr_in6)
++			&& blen >= (socklen_t)sizeof(struct sockaddr_in6)) {
++			const struct sockaddr_in6* want =
++				(const struct sockaddr_in6*)addr;
++			const struct sockaddr_in6* got =
++				(const struct sockaddr_in6*)&bound;
++			if(want->sin6_port == got->sin6_port
++				&& memcmp(&want->sin6_addr, &got->sin6_addr,
++					sizeof(want->sin6_addr)) == 0)
++				matched = 1;
++#endif
++		}
++		if(matched) {
++			int dupfd;
++#ifdef F_DUPFD_CLOEXEC
++			dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++#else
++			dupfd = dup(fd);
++			if(dupfd != -1)
++				(void)fcntl(dupfd, F_SETFD, FD_CLOEXEC);
+ #endif
++			if(dupfd != -1) {
++				(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
++				return dupfd;
++			}
++			return -1;
++		}
++	}
++	return -1;
++}
++#endif /* !USE_WINSOCK */
+ 
+ int
+ create_udp_sock(int family, int socktype, struct sockaddr* addr,
+@@ -267,15 +349,26 @@
+ #if !defined(IP_FREEBIND)
+ 	(void)freebind;
+ #endif
++#ifndef USE_WINSOCK
++	int got_inherited = 0;
++#endif
+ #ifdef HAVE_SYSTEMD
+ 	int got_fd_from_systemd = 0;
+-
++#else
++	(void)use_systemd;
++#endif
++#ifndef USE_WINSOCK
++	if(listen && (s = korben_get_inherited_fd(family, socktype, addr,
++		addrlen)) != -1) {
++		got_inherited = 1;
++	} else
++#endif
++	{
++#ifdef HAVE_SYSTEMD
+ 	if (!use_systemd
+ 	    || (use_systemd
+ 		&& (s = systemd_get_activated(family, socktype, -1, addr,
+ 					      addrlen, NULL)) == -1)) {
+-#else
+-	(void)use_systemd;
+ #endif
+ 	if((s = socket(family, socktype, 0)) == -1) {
+ 		*inuse = 0;
+@@ -300,6 +393,7 @@
+ 		got_fd_from_systemd = 1;
+ 	}
+ #endif
++	}
+ 	if(listen) {
+ #ifdef SO_REUSEADDR
+ 		if(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (void*)&on,
+@@ -507,6 +601,9 @@
+ 			 * or both, with BindIPv6Only=default, ipv6-only or
+ 			 * both in systemd.socket, so it is not set here. */
+ 			&& !got_fd_from_systemd
++#   endif
++#   ifndef USE_WINSOCK
++			&& !got_inherited
+ #   endif
+ 			) {
+ 			int val=(v6only==2)?0:1;
+@@ -667,6 +764,9 @@
+ #ifdef HAVE_SYSTEMD
+ 		!got_fd_from_systemd &&
+ #endif
++#ifndef USE_WINSOCK
++		!got_inherited &&
++#endif
+ 		bind(s, (struct sockaddr*)addr, addrlen) != 0) {
+ 		*noproto = 0;
+ 		*inuse = 0;
+@@ -720,6 +820,9 @@
+ 	|| defined(SO_BINDANY) || defined(TCP_NODELAY)
+ 	int on = 1;
+ #endif
++#ifndef USE_WINSOCK
++	int got_inherited = 0;
++#endif
+ #ifdef HAVE_SYSTEMD
+ 	int got_fd_from_systemd = 0;
+ #endif
+@@ -734,14 +837,22 @@
+ #endif
+ 	verbose_print_addr(addr, additional);
+ 	*noproto = 0;
++#ifndef HAVE_SYSTEMD
++	(void)use_systemd;
++#endif
++#ifndef USE_WINSOCK
++	if((s = korben_get_inherited_fd(addr->ai_family, addr->ai_socktype,
++		addr->ai_addr, addr->ai_addrlen)) != -1) {
++		got_inherited = 1;
++	} else
++#endif
++	{
+ #ifdef HAVE_SYSTEMD
+ 	if (!use_systemd ||
+ 	    (use_systemd
+ 	     && (s = systemd_get_activated(addr->ai_family, addr->ai_socktype, 1,
+ 					   addr->ai_addr, addr->ai_addrlen,
+ 					   NULL)) == -1)) {
+-#else
+-	(void)use_systemd;
+ #endif
+ 	if((s = socket(addr->ai_family, addr->ai_socktype, 0)) == -1) {
+ #ifndef USE_WINSOCK
+@@ -794,6 +905,7 @@
+ 		got_fd_from_systemd = 1;
+     }
+ #endif
++	}
+ #ifdef SO_REUSEADDR
+ 	if(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (void*)&on,
+ 		(socklen_t)sizeof(on)) < 0) {
+@@ -838,6 +950,9 @@
+ 		 * both in systemd.socket, so it is not set here. */
+ 		&& !got_fd_from_systemd
+ #  endif
++#  ifndef USE_WINSOCK
++		&& !got_inherited
++#  endif
+ 		) {
+ 		if(setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY,
+ 			(void*)&on, (socklen_t)sizeof(on)) < 0) {
+@@ -880,6 +995,9 @@
+ #ifdef HAVE_SYSTEMD
+ 		!got_fd_from_systemd &&
+ #endif
++#ifndef USE_WINSOCK
++		!got_inherited &&
++#endif
+         bind(s, addr->ai_addr, addr->ai_addrlen) != 0) {
+ #ifndef USE_WINSOCK
+ 		/* detect freebsd jail with no ipv6 permission */
+@@ -903,7 +1021,11 @@
+ 		sock_close(s);
+ 		return -1;
+ 	}
+-	if(listen(s, TCP_BACKLOG) == -1) {
++	if(
++#ifndef USE_WINSOCK
++		!got_inherited &&
++#endif
++		listen(s, TCP_BACKLOG) == -1) {
+ 		log_err("can't listen: %s", sock_strerror(errno));
+ 		sock_close(s);
+ 		return -1;

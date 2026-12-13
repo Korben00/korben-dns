@@ -409,7 +409,7 @@ struct SettingsView: View {
             } message: { Text(L("Le service sera réinstallé avec une autorisation macOS. Vos réglages seront conservés.")) }
             .confirmationDialog(L("Désinstaller le service DNS ?"), isPresented: $model.confirmingRemoval, titleVisibility: .visible) {
                 Button(L("Désinstaller"), role: .destructive) { model.remove() }
-            } message: { Text(L("Le service sera arrêté et retiré. Les DNS restent sur localhost ; modifiez-les manuellement pour utiliser un autre résolveur.")) }
+            } message: { Text(L("Les réglages DNS du réseau seront restaurés avant l’arrêt et la suppression du service.")) }
     }
 
     private var sidebar: some View {
@@ -824,7 +824,7 @@ struct SettingsView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(L("Retirer le service de ce Mac")).font(.system(size: 13, weight: .medium))
-                        Text(L("Arrête et retire le service. Localhost reste configuré : changez vos DNS manuellement si nécessaire.")).font(.system(size: 12)).foregroundStyle(.secondary)
+                        Text(L("Restaure les DNS du réseau, puis arrête et retire le service.")).font(.system(size: 12)).foregroundStyle(.secondary)
                     }
                     Spacer(); Button(L("Désinstaller…"), role: .destructive) { model.confirmingRemoval = true }.disabled(!model.installed || model.busy)
                 }

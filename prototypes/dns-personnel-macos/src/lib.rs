@@ -13,6 +13,7 @@ pub mod mode_control;
 pub mod network;
 pub mod network_diagnostics;
 pub mod network_yield;
+pub mod port_guard;
 pub mod preferences;
 pub mod recovery;
 pub mod recovery_trace;

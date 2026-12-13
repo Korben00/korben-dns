@@ -38,6 +38,7 @@ class PatchTests(unittest.TestCase):
             'daemon/worker.c',
             'services/outside_network.c',
             'services/outside_network.h',
+            'services/listen_dnsport.c',
         ])
 
     def test_exact_application_and_double_application_rejected(self):

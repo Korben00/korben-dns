@@ -89,6 +89,11 @@ pub fn attach(pid: u32, owner: &str) -> Result<()> {
 pub fn attached() -> bool {
     SESSION.lock().is_ok_and(|s| s.is_some())
 }
+pub fn detach() {
+    if let Ok(mut session) = SESSION.lock() {
+        *session = None;
+    }
+}
 pub fn alive() -> bool {
     SESSION.lock().is_ok_and(|s| {
         s.as_ref()
@@ -100,6 +105,11 @@ pub fn request_exit() {
 }
 pub fn exiting() -> bool {
     EXIT.load(Ordering::Acquire)
+}
+#[cfg(test)]
+pub fn reset_for_test() {
+    EXIT.store(false, Ordering::Release);
+    detach();
 }
 
 #[cfg(test)]

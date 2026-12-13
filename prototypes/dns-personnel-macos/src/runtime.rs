@@ -361,7 +361,11 @@ pub fn remote_root_addresses(zone: &std::path::Path) -> Result<Vec<String>> {
     Ok(addresses)
 }
 
-fn launch_guard(paths: &Paths, port: u16) -> Result<Option<std::process::Child>> {
+fn launch_guard(
+    paths: &Paths,
+    port: u16,
+    port_guard: Option<&crate::port_guard::PortGuard>,
+) -> Result<Option<std::process::Child>> {
     let executable = if unsafe { libc::geteuid() } == 0 {
         if !crate::service::is_system(paths) {
             return Err("Service installé requis.".into());
@@ -382,19 +386,24 @@ fn launch_guard(paths: &Paths, port: u16) -> Result<Option<std::process::Child>>
     if port < 1024 && (!crate::service::is_system(paths) || unsafe { libc::geteuid() } != 0) {
         Err("Utilisez le service installé ou testez avec --port 15353.".into())
     } else {
-        Ok(Some(
-            Command::new(executable)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| e.to_string())?,
-        ))
+        let mut command = Command::new(executable);
+        command
+            .args(args)
+            .env_remove(crate::port_guard::ENV_VAR)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(pg) = port_guard {
+            pg.apply_to_command(&mut command)?;
+        }
+        Ok(Some(command.spawn().map_err(|e| e.to_string())?))
     }
 }
 
 pub fn guard(paths: &Paths, parent: i32, daemon: bool) -> Result<()> {
+    // Capture and immediately mark inherited localhost FDs FD_CLOEXEC so no
+    // intermediate helper (such as the relay bridge) can inherit them.
+    let mut inherited_fds = crate::port_guard::take_inherited_fds_from_env();
     let owner = crate::service::owner(paths)?;
     if owner == 0 || parent <= 1 {
         return Err("Propriétaire ou contrôleur invalide.".into());
@@ -440,8 +449,12 @@ pub fn guard(paths: &Paths, parent: i32, daemon: bool) -> Result<()> {
     let selected = crate::preferences::load(paths)?.relay;
     let mut relay = selected.as_ref().map(|p| crate::relay::Bridge::launch(paths, p)).transpose()?;
     let mut engine = Command::new(paths.unbound());
-    engine.env_remove("KORBEN_RELAY_PORT").env_remove("KORBEN_RELAY_TOKEN");
+    engine
+        .env_remove("KORBEN_RELAY_PORT")
+        .env_remove("KORBEN_RELAY_TOKEN")
+        .env_remove(crate::port_guard::ENV_VAR);
     if let Some(relay) = &relay { engine.envs(relay.env()); }
+    crate::port_guard::apply_owned_fds_to_command(&inherited_fds, &mut engine)?;
     let mut child = engine
         .arg("-d")
         .arg("-c")
@@ -451,6 +464,9 @@ pub fn guard(paths: &Paths, parent: i32, daemon: bool) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
+    // Unbound has inherited the localhost FDs (and the controller retains its
+    // own PortGuard). Close guard's copies immediately.
+    inherited_fds.clear();
     if let Some(stderr) = child.stderr.take() {
         let event_path = paths.state.join("events.sock");
         std::thread::spawn(move || {
@@ -960,6 +976,18 @@ pub fn serve(
     isolate_root: bool,
     doh_port: Option<u16>,
 ) -> Result<()> {
+    let mut port_guard = None;
+    serve_with_guard(paths, port, lease, isolate_root, doh_port, &mut port_guard)
+}
+
+pub(crate) fn serve_with_guard(
+    paths: &Paths,
+    port: u16,
+    lease: Option<u64>,
+    isolate_root: bool,
+    doh_port: Option<u16>,
+    port_guard: &mut Option<crate::port_guard::PortGuard>,
+) -> Result<()> {
     let _lock = crate::Lock::acquire(paths)?;
     crate::network_yield::set_mode(crate::network_yield::Mode::Direct);
     crate::service::clear_forwarding();
@@ -1060,15 +1088,29 @@ pub fn serve(
             None
         },
     };
+    // Acquire the explicit localhost PortGuard (fail-closed SERVFAIL/RST) BEFORE
+    // pointing macOS DNS at localhost (claim_relay) and BEFORE launching Unbound.
+    if port_guard.is_none() {
+        *port_guard = Some(crate::port_guard::PortGuard::bind(port)?);
+    }
+    if let Some(pg) = port_guard.as_ref() {
+        pg.set_engine_active(false);
+    }
     let intent = crate::preferences::load(paths)?;
     if intent.relay.is_some() && intent.manage_system_dns && crate::preferences::managed(paths) {
         crate::service::claim_relay(paths)?;
         value.system_dns_changed = crate::service::is_system(paths);
     }
     write_current(paths, &mut value)?;
-    let mut guard = match launch_guard(paths, port) {
+    if let Some(pg) = port_guard.as_ref() {
+        pg.set_engine_active(true);
+    }
+    let mut guard = match launch_guard(paths, port, port_guard.as_ref()) {
         Ok(child) => child,
         Err(error) => {
+            if let Some(pg) = port_guard.as_ref() {
+                pg.set_engine_active(false);
+            }
             value.phase = "error".into();
             value.message = error.clone();
             value.root_in_use = false;
@@ -1186,7 +1228,13 @@ pub fn serve(
             let engine_stopped = guard
                 .as_mut()
                 .is_some_and(|child| child.try_wait().ok().flatten().is_some());
-            if engine_stopped { value.resolver_metrics = None; }
+            if engine_stopped {
+                guard = None;
+                value.resolver_metrics = None;
+                if let Some(pg) = port_guard.as_ref() {
+                    pg.set_engine_active(false);
+                }
+            }
             let ipc_action = {
                 let mut reload_cb = || -> Result<()> {
                     let prefs = crate::preferences::load(paths)?;
@@ -1257,6 +1305,16 @@ pub fn serve(
                     if let Some(child) = guard.as_mut() {
                         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
                             unsafe { libc::kill(child.id() as i32, libc::SIGTERM); }
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                        if child.try_wait().ok().flatten().is_some() {
+                            guard = None;
+                            if let Some(pg) = port_guard.as_ref() {
+                                pg.set_engine_active(false);
+                            }
                         }
                     }
                     modes = crate::mode_control::ModeController::default();
@@ -1651,6 +1709,9 @@ pub fn serve(
                     continue;
                 }
                 guard = None;
+                if let Some(pg) = port_guard.as_ref() {
+                    pg.set_engine_active(false);
+                }
                 if STOP.load(Ordering::Relaxed) || crate::ui_session::exiting()
                     || crate::service::is_system(paths) && !crate::ui_session::alive()
                 { break; }
@@ -1665,7 +1726,10 @@ pub fn serve(
                 }
                 let began = Instant::now();
                 crate::recovery_trace::stage(paths, Stage::Launch, Outcome::Started, Duration::ZERO);
-                let launched = launch_guard(paths, port);
+                if let Some(pg) = port_guard.as_ref() {
+                    pg.set_engine_active(true);
+                }
+                let launched = launch_guard(paths, port, port_guard.as_ref());
                 traced_stage(paths, Stage::Launch, began, &launched.as_ref().map(|_| ()).map_err(Clone::clone));
                 match launched {
                     Ok(child) => {
@@ -1673,6 +1737,9 @@ pub fn serve(
                         engine_launched(paths, &mut value);
                     },
                     Err(error) => {
+                        if let Some(pg) = port_guard.as_ref() {
+                            pg.set_engine_active(false);
+                        }
                         recovery_error(paths, &mut value, &mut repair, &error);
                         continue;
                     }
@@ -1761,10 +1828,22 @@ pub fn serve(
     // Activity lives only while the engine runs, as on Windows and Linux.
     crate::activity::clear();
     if let Some(ref mut child) = guard {
+        if child.try_wait().ok().flatten().is_none() {
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
+            }
+        }
         let deadline = Instant::now() + Duration::from_secs(3);
         while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    if let Some(pg) = port_guard.as_ref() {
+        pg.set_engine_active(false);
     }
     value.running = false;
     value.root_in_use = false;

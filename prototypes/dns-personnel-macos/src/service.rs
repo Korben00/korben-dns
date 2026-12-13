@@ -90,7 +90,11 @@ fn finish_session(p: &Paths) -> Result<()> {
     crate::ui_session::request_exit();
     // A crash in strict relay mode must not restore an external resolver.
     // An explicit Quit/Stop retains the existing network restore behavior.
-    if requested || prefs.relay.is_none() { let _ = release(p); }
+    // Never swallow a restore error outside strict relay mode: network-original.plist
+    // stays on disk so launchd KeepAlive/PathState will re-run recovery.
+    if requested || prefs.relay.is_none() {
+        release(p)?;
+    }
     prefs.enabled = false;
     crate::preferences::save(p, prefs)?;
     Ok(())
@@ -99,7 +103,89 @@ fn finish_session(p: &Paths) -> Result<()> {
 pub const BASE: &str = "/Library/Application Support/DNSPersonnel";
 pub const LABEL: &str = "info.korben.dnspersonnel.resolver";
 pub const PLIST: &str = "/Library/LaunchDaemons/info.korben.dnspersonnel.resolver.plist";
+pub const NETWORK_SNAPSHOT: &str = "network-original.plist";
 pub const DOH_PORT: u16 = 8443;
+
+const MDNS_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
+fn network_snapshot(p: &Paths) -> PathBuf {
+    p.state.join(NETWORK_SNAPSHOT)
+}
+
+fn release_port_guard(p: &Paths, port_guard: &mut Option<crate::port_guard::PortGuard>) {
+    if port_guard.is_some() {
+        if is_system(p) {
+            std::thread::sleep(MDNS_GRACE);
+        }
+        *port_guard = None;
+    }
+}
+
+fn release_with_retry(p: &Paths, attempts: usize) -> Result<()> {
+    let mut last = release(p);
+    for _ in 1..attempts {
+        if last.is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        last = release(p);
+    }
+    last
+}
+
+fn handle_sigterm(p: &Paths, port: u16, port_guard: &mut Option<crate::port_guard::PortGuard>) {
+    if !is_system(p) {
+        *port_guard = None;
+        return;
+    }
+    let strict_relay = crate::preferences::load(p)
+        .ok()
+        .is_some_and(|prefs| prefs.relay.is_some());
+    if !strict_relay {
+        if network_snapshot(p).exists() && port_guard.is_none() {
+            *port_guard = crate::port_guard::PortGuard::bind(port).ok();
+        }
+        if let Some(pg) = port_guard.as_ref() {
+            pg.set_engine_active(false);
+        }
+        let _ = release(p);
+        release_port_guard(p, port_guard);
+    } else {
+        // Strict relay mode must never leak to ISP DNS on shutdown; keep
+        // network-original.plist so PathState re-arms PortGuard on next boot.
+        *port_guard = None;
+    }
+}
+
+fn strict_fail_closed_active(p: &Paths) -> bool {
+    is_system(p)
+        && !crate::ui_session::exiting()
+        && network_snapshot(p).exists()
+        && crate::preferences::load(p).is_ok_and(|prefs| prefs.relay.is_some())
+}
+
+fn uninstall_with(
+    p: &Paths,
+    bootout: impl FnOnce(&Paths) -> Result<()>,
+    cleanup: impl FnOnce(&Paths) -> Result<()>,
+) -> Result<()> {
+    // Disable first so a still-running controller cannot re-claim localhost
+    // during shutdown.
+    if let Ok(mut prefs) = crate::preferences::load(p) {
+        prefs.enabled = false;
+        let _ = crate::preferences::save(p, prefs);
+    }
+    release(p)?;
+    bootout(p)?;
+    // Re-check after the daemon is completely unloaded: if a race re-created
+    // the localhost snapshot before bootout completed, restore again before
+    // deleting BASE.
+    if network_snapshot(p).exists() {
+        release(p)?;
+    }
+    cleanup(p)?;
+    Ok(())
+}
 
 pub fn network(paths: &Paths, action: &str) -> Result<()> {
     // Outside the system installation nothing touches macOS: a test stages
@@ -528,31 +614,98 @@ pub fn manager(p: &Paths, port: u16, doh: Option<u16>) -> Result<()> {
     use std::time::Duration;
     atomic_write(&p.state.join("managed"), b"1\n")?;
     runtime::signals();
-    let waiting_since = std::time::Instant::now();
+    let mut port_guard: Option<crate::port_guard::PortGuard> = None;
+
+    // Boot or launchd KeepAlive/PathState restart after a crash/SIGKILL while
+    // network-original.plist is present and no UI is attached yet.
+    if is_system(p) && network_snapshot(p).exists() && !crate::ui_session::attached() {
+        port_guard = Some(crate::port_guard::PortGuard::bind(port)?);
+        let prefs = crate::preferences::load(p)?;
+        if prefs.relay.is_none() {
+            release_with_retry(p, 3)?;
+            if !network_snapshot(p).exists() {
+                let mut disabled = prefs;
+                disabled.enabled = false;
+                let _ = crate::preferences::save(p, disabled);
+                release_port_guard(p, &mut port_guard);
+                return Ok(());
+            }
+        }
+        // Strict relay mode (or an unrestored localhost entry): keep PortGuard
+        // active in fail-closed SERVFAIL/RST mode until the UI attaches or an
+        // explicit Stop/Shutdown/restore clears network-original.plist.
+    }
+
+    let mut waiting_since = std::time::Instant::now();
     loop {
         if runtime::interrupted_requested() {
+            handle_sigterm(p, port, &mut port_guard);
             return Ok(());
         }
-        if is_system(p)
-            && (crate::ui_session::exiting()
-                || crate::ui_session::attached() && !crate::ui_session::alive())
-        {
-            finish_session(p)?;
-            return Ok(());
-        }
-        if is_system(p)
-            && !crate::ui_session::attached()
-            && waiting_since.elapsed() > Duration::from_secs(30)
-        {
-            finish_session(p)?;
-            return Ok(());
+        if is_system(p) {
+            if crate::ui_session::exiting() {
+                finish_session(p)?;
+                release_port_guard(p, &mut port_guard);
+                return Ok(());
+            }
+            if crate::ui_session::attached() && !crate::ui_session::alive() {
+                if strict_fail_closed_active(p) {
+                    if port_guard.is_none() {
+                        port_guard = Some(crate::port_guard::PortGuard::bind(port)?);
+                    }
+                    if let Some(pg) = port_guard.as_ref() {
+                        pg.set_engine_active(false);
+                    }
+                    crate::ui_session::detach();
+                    waiting_since = std::time::Instant::now();
+                } else {
+                    finish_session(p)?;
+                    release_port_guard(p, &mut port_guard);
+                    return Ok(());
+                }
+            } else if !crate::ui_session::attached()
+                && waiting_since.elapsed() > Duration::from_secs(30)
+                && !strict_fail_closed_active(p)
+                && !(port_guard.is_some() && network_snapshot(p).exists())
+            {
+                finish_session(p)?;
+                release_port_guard(p, &mut port_guard);
+                return Ok(());
+            }
         }
         if crate::preferences::load(p)?.enabled && (!is_system(p) || crate::ui_session::alive()) {
-            match runtime::serve(p, port, None, false, doh) {
+            if is_system(p) {
+                ensure_root_ready(p)?;
+            }
+            match runtime::serve_with_guard(p, port, None, false, doh, &mut port_guard) {
                 Err(e) if e == "Reconfiguration demandée." => continue,
-                other => other?,
+                Ok(()) => {}
+                Err(e) => {
+                    if is_system(p) && port_guard.is_some() && network_snapshot(p).exists() {
+                        if let Some(pg) = port_guard.as_ref() {
+                            pg.set_engine_active(false);
+                        }
+                        if !strict_fail_closed_active(p) {
+                            let _ = release(p);
+                            release_port_guard(p, &mut port_guard);
+                            return Err(e);
+                        }
+                        // Strict relay mode with localhost still active: stay
+                        // in the paused/control loop holding PortGuard rather
+                        // than dropping the guard for ThrottleInterval (2 s).
+                        let mut disabled = crate::preferences::load(p)?;
+                        disabled.enabled = false;
+                        let _ = crate::preferences::save(p, disabled);
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+            if port_guard.is_some() && !network_snapshot(p).exists() {
+                release_port_guard(p, &mut port_guard);
             }
             if runtime::interrupted_requested() {
+                handle_sigterm(p, port, &mut port_guard);
                 return Ok(());
             }
         }
@@ -561,16 +714,45 @@ pub fn manager(p: &Paths, port: u16, doh: Option<u16>) -> Result<()> {
         loop {
             if runtime::interrupted_requested() {
                 close_control(p);
+                handle_sigterm(p, port, &mut port_guard);
                 return Ok(());
             }
-            if crate::ui_session::exiting()
-                || is_system(p)
-                    && (crate::ui_session::attached() && !crate::ui_session::alive()
-                        || !crate::ui_session::attached()
-                            && waiting_since.elapsed() > Duration::from_secs(30))
-            {
+            if port_guard.is_some() && !network_snapshot(p).exists() {
+                release_port_guard(p, &mut port_guard);
+            }
+            if crate::ui_session::exiting() {
+                close_control(p);
                 finish_session(p)?;
+                release_port_guard(p, &mut port_guard);
                 return Ok(());
+            }
+            if is_system(p) {
+                if crate::ui_session::attached() && !crate::ui_session::alive() {
+                    if strict_fail_closed_active(p) {
+                        if port_guard.is_none() {
+                            port_guard = Some(crate::port_guard::PortGuard::bind(port)?);
+                        }
+                        if let Some(pg) = port_guard.as_ref() {
+                            pg.set_engine_active(false);
+                        }
+                        crate::ui_session::detach();
+                        waiting_since = std::time::Instant::now();
+                    } else {
+                        close_control(p);
+                        finish_session(p)?;
+                        release_port_guard(p, &mut port_guard);
+                        return Ok(());
+                    }
+                } else if !crate::ui_session::attached()
+                    && waiting_since.elapsed() > Duration::from_secs(30)
+                    && !strict_fail_closed_active(p)
+                    && !(port_guard.is_some() && network_snapshot(p).exists())
+                {
+                    close_control(p);
+                    finish_session(p)?;
+                    release_port_guard(p, &mut port_guard);
+                    return Ok(());
+                }
             }
             let mut status = crate::status(p)?;
             status.running = false;
@@ -729,7 +911,8 @@ pub fn launch_plist(
         .chain(args.iter().cloned())
         .map(|s| format!("<string>{}</string>", xml(&s)))
         .collect::<String>();
-    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array>{args}</array><key>RunAtLoad</key><false/><key>MachServices</key><dict><key>{label}</key><true/></dict><key>Sockets</key><dict><key>Control</key><dict><key>SockPathName</key><string>{}</string><key>SockPathOwner</key><integer>{owner}</integer><key>SockPathMode</key><integer>384</integer></dict></dict><key>ThrottleInterval</key><integer>2</integer><key>ExitTimeOut</key><integer>10</integer><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string><key>Umask</key><integer>63</integer></dict></plist>\n", xml(&paths().socket().to_string_lossy()), xml(&log.to_string_lossy()), xml(&log.to_string_lossy()), label = xml(label))
+    let snapshot = xml(&network_snapshot(&paths()).to_string_lossy());
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array>{args}</array><key>RunAtLoad</key><false/><key>KeepAlive</key><dict><key>PathState</key><dict><key>{snapshot}</key><true/></dict></dict><key>MachServices</key><dict><key>{label}</key><true/></dict><key>Sockets</key><dict><key>Control</key><dict><key>SockPathName</key><string>{}</string><key>SockPathOwner</key><integer>{owner}</integer><key>SockPathMode</key><integer>384</integer></dict></dict><key>ThrottleInterval</key><integer>2</integer><key>ExitTimeOut</key><integer>10</integer><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string><key>Umask</key><integer>63</integer></dict></plist>\n", xml(&paths().socket().to_string_lossy()), xml(&log.to_string_lossy()), xml(&log.to_string_lossy()), label = xml(label))
 }
 fn root_required() -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
@@ -823,11 +1006,18 @@ pub fn install(source: &Path, uid: u32, source_state: &Path) -> Result<()> {
         &p,
         15,
     )?;
-    if let Some(relay) = crate::preferences::load(&p)?.relay {
+    let existing_relay = crate::preferences::load(&p)?.relay;
+    if let Some(relay) = &existing_relay {
         relay.validate().map_err(|_| "Modifiez le relais HTTPS dans l’ancienne version avant la mise à jour.")?;
     }
     let engine_gid = crate::engine_user::prepare(&p)?;
     // A bad candidate must not stop the currently installed engine.
+    // Outside strict relay mode, restore system DNS before stopping the
+    // existing daemon so macOS never points at an unguarded localhost:53
+    // during the upgrade window.
+    if existing_relay.is_none() && network_snapshot(&p).exists() {
+        let _ = release(&p);
+    }
     let _ = capture(
         Command::new("/bin/launchctl").args(["bootout", &format!("system/{LABEL}")]),
         &p,
@@ -906,6 +1096,19 @@ pub fn install(source: &Path, uid: u32, source_state: &Path) -> Result<()> {
     )?;
     Ok(())
 }
+fn ensure_root_ready(p: &Paths) -> Result<()> {
+    let old = root::load(p).ok();
+    if old.as_ref().is_none_or(|r| r.meta.expires_at <= now() + 10) {
+        match root::fetch(p, old.as_ref().map(|r| &r.meta)).and_then(|v| root::promote(p, v)) {
+            Ok(root) => publish_root(p, &root.zone)?,
+            // serve() resumes in direct root recursion and keeps refreshing.
+            Err(_) if old.is_some() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     root_required()?;
     let p = paths();
@@ -915,15 +1118,8 @@ pub fn run() -> Result<()> {
     activate_control()?;
     #[cfg(target_os = "macos")]
     activate_mach()?;
-    let old = root::load(&p).ok();
-    if old.as_ref().is_none_or(|r| r.meta.expires_at <= now() + 10) {
-        match root::fetch(&p, old.as_ref().map(|r| &r.meta)).and_then(|v| root::promote(&p, v)) {
-            Ok(root) => publish_root(&p, &root.zone)?,
-            // serve() resumes in direct root recursion and keeps refreshing.
-            Err(_) if old.is_some() => {}
-            Err(error) => return Err(error),
-        }
-    }
+    // Never run a network root::fetch() before manager() arms PortGuard and
+    // handles KeepAlive/PathState boot recovery for network-original.plist.
     manager(&p, 53, Some(DOH_PORT))
 }
 pub fn info() -> Result<serde_json::Value> {
@@ -1127,18 +1323,26 @@ pub fn dispatch(args: &[String]) -> Result<bool> {
             root_required()?;
             settings()?;
             let p = paths();
-            network(&p, "stop")?;
-            let _ = capture(
-                Command::new("/bin/launchctl").args(["bootout", &format!("system/{LABEL}")]),
+            uninstall_with(
                 &p,
-                20,
-            );
-            // The daemon's files go away only once it is gone: deleting them
-            // under it slows its exit, and the next install fails to bootstrap.
-            unloaded()?;
-            let _ = crate::authorization::remove_right(&p);
-            fs::remove_file(PLIST).map_err(|e| e.to_string())?;
-            fs::remove_dir_all(BASE).map_err(|e| e.to_string())?;
+                |p| {
+                    let _ = capture(
+                        Command::new("/bin/launchctl")
+                            .args(["bootout", &format!("system/{LABEL}")]),
+                        p,
+                        20,
+                    );
+                    // The daemon's files go away only once it is gone: deleting them
+                    // under it slows its exit, and the next install fails to bootstrap.
+                    unloaded()
+                },
+                |p| {
+                    let _ = crate::authorization::remove_right(p);
+                    fs::remove_file(PLIST).map_err(|e| e.to_string())?;
+                    fs::remove_dir_all(BASE).map_err(|e| e.to_string())?;
+                    Ok(())
+                },
+            )?;
         }
         "fallback-presets" => println!(
             "{}",
@@ -1196,12 +1400,74 @@ mod tests {
             &p.state.join("launchd.log"),
             501,
         );
-        assert!(!s.contains("<key>KeepAlive</key>"));
+        assert!(
+            s.contains("<key>KeepAlive</key><dict><key>PathState</key><dict><key>/Library/Application Support/DNSPersonnel/state/network-original.plist</key><true/></dict></dict>"),
+            "launch_plist must guard network-original.plist with KeepAlive/PathState: {s}"
+        );
+        assert!(
+            !s.contains("<key>KeepAlive</key><true/>"),
+            "launch_plist must not use unconditional KeepAlive"
+        );
         assert!(s.contains("<key>MachServices</key><dict><key>info.korben.dnspersonnel.resolver</key><true/></dict>"));
         assert!(s.contains("<key>Sockets</key>"));
         assert!(s.contains("<key>SockPathOwner</key><integer>501</integer>"));
         assert!(!s.contains("/bin/sh"));
         assert!(s.contains("<key>RunAtLoad</key><false/>"));
+    }
+
+    #[test]
+    fn uninstall_restores_dns_before_bootout_and_aborts_on_restore_failure() {
+        let _shared = crate::test_engine::exclusive();
+        let engine = crate::test_engine::Engine::new("uninstall-restore");
+        let p = &engine.paths;
+
+        // Staging a failure on "restore" must abort uninstall before bootout or file deletion.
+        engine.fail("network-restore", true);
+        let steps = std::cell::RefCell::new(Vec::new());
+        let failed = uninstall_with(
+            p,
+            |_| {
+                steps.borrow_mut().push("bootout");
+                Ok(())
+            },
+            |_| {
+                steps.borrow_mut().push("cleanup");
+                Ok(())
+            },
+        );
+        assert!(failed.is_err(), "uninstall must fail when DNS restore fails");
+        assert!(steps.borrow().is_empty(), "bootout/cleanup must not run when DNS restore fails");
+        engine.fail("network-restore", false);
+
+        // Staging a failure on "stop" must NOT fail uninstall (proving uninstall calls "restore", not "stop").
+        engine.fail("network-stop", true);
+        uninstall_with(
+            p,
+            |_| {
+                steps.borrow_mut().push("bootout");
+                Ok(())
+            },
+            |_| {
+                steps.borrow_mut().push("cleanup");
+                Ok(())
+            },
+        )
+        .expect("uninstall must use restore, not stop");
+        assert_eq!(*steps.borrow(), vec!["bootout", "cleanup"]);
+        engine.fail("network-stop", false);
+    }
+
+    #[test]
+    fn finish_session_propagates_restore_failure_outside_strict_relay() {
+        let _shared = crate::test_engine::exclusive();
+        crate::ui_session::reset_for_test();
+        let engine = crate::test_engine::Engine::new("finish-session-restore");
+        let p = &engine.paths;
+        engine.fail("network-restore", true);
+        let res = finish_session(p);
+        engine.fail("network-restore", false);
+        crate::ui_session::reset_for_test();
+        assert!(res.is_err(), "finish_session must not swallow restore errors outside strict relay");
     }
 
     #[test]

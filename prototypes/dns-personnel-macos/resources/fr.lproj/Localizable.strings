@@ -95,7 +95,7 @@
 "DNS activé" = "DNS activé";
 "DNS de ce Mac" = "DNS de ce Mac";
 "Le service sera réinstallé avec une autorisation macOS. Vos réglages seront conservés." = "Le service sera réinstallé avec une autorisation macOS. Vos réglages seront conservés.";
-"Le service sera arrêté et retiré. Les DNS restent sur localhost ; modifiez-les manuellement pour utiliser un autre résolveur." = "Le service sera arrêté et retiré. Les DNS restent sur localhost ; modifiez-les manuellement pour utiliser un autre résolveur.";
+"Les réglages DNS du réseau seront restaurés avant l’arrêt et la suppression du service." = "Les réglages DNS du réseau seront restaurés avant l’arrêt et la suppression du service.";
 "DNS local de l’app" = "DNS local de l’app";
 "Vérification du DNS utilisé par macOS…" = "Vérification du DNS utilisé par macOS…";
 "macOS n’annonce pas de DNS général pour le moment." = "macOS n’annonce pas de DNS général pour le moment.";
@@ -449,7 +449,7 @@
 "La copie locale de cette liste est illisible. Elle n’est pas appliquée ; actualisez la liste." = "La copie locale de cette liste est illisible. Elle n’est pas appliquée ; actualisez la liste.";
 
 "Réinstalle le service en conservant vos réglages." = "Réinstalle le service en conservant vos réglages.";
-"Arrête et retire le service. Localhost reste configuré : changez vos DNS manuellement si nécessaire." = "Arrête et retire le service. Localhost reste configuré : changez vos DNS manuellement si nécessaire.";
+"Restaure les DNS du réseau, puis arrête et retire le service." = "Restaure les DNS du réseau, puis arrête et retire le service.";
 "Résolution perturbée" = "Résolution perturbée";
 "En attente du réseau" = "En attente du réseau";
 "Le réseau n’est pas disponible. Le DNS local reste actif." = "Le réseau n’est pas disponible. Le DNS local reste actif.";

@@ -22,5 +22,13 @@
     "target": "services/outside_network.h",
     "before_sha256": "998398413aac7ba7c73d004b911243ce431da479d7f069e5810f327ee9ace0a0",
     "after_sha256": "122482b5eb26e1adf24ff5cde652b477f1d38c7ae92936fc0be3eba7a8265752"
+  },
+  {
+    "version": "1.26.2",
+    "filename": "listen-inherited-fds-c.patch",
+    "patch_sha256": "152dbdcab44be0317e5758de979ef523e2746285c0d40cf88eeb858be13bff17",
+    "target": "services/listen_dnsport.c",
+    "before_sha256": "9e868f863f82c8a23aac9a3a8fc46df6dfd92f6a6b343724d7f6f879167d3d72",
+    "after_sha256": "5b4ddd107848d4d9f3ebc94bfbad8d287342a9f11d28ef0e93337cfe56bd9dcc"
   }
 ]

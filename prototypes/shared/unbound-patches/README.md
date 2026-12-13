@@ -92,3 +92,25 @@ when the two variables are absent.
 The upstream detached signature must be verified before these patches
 are applied. The manifest binds the exact patch, input and output hashes.
 A runtime that lacks either patch must be rebuilt before packaging.
+
+## Inherited loopback listening sockets
+
+`listen-inherited-fds-c.patch` allows Unbound on POSIX platforms (guarded by
+`#ifndef USE_WINSOCK`) to adopt pre-bound listening sockets passed by the
+KORBEN DNS supervisor via the `KORBEN_INHERITED_FDS` environment variable
+(comma-separated list of up to 8 numeric file descriptors, each `>= 3`).
+
+In `create_udp_sock` (only when `listen != 0`) and `create_tcp_accept_sock`,
+each candidate descriptor is verified with `getsockopt(SO_TYPE)` and
+`getsockname()` for an exact `(family, socktype, address, port)` match. On a
+match, Unbound duplicates the descriptor with `F_DUPFD_CLOEXEC` (or `dup()` +
+`FD_CLOEXEC`), marks the inherited descriptor `FD_CLOEXEC`, and skips
+`socket()`, `IPV6_V6ONLY`, `bind()` and `listen()`. Any listener not present in
+`KORBEN_INHERITED_FDS` (such as LAN interfaces, DoH port 8443, or runs without
+the variable) falls back to the standard Unbound path unchanged.
+
+| Input | SHA-256 |
+| --- | --- |
+| Upstream `services/listen_dnsport.c` | `9e868f863f82c8a23aac9a3a8fc46df6dfd92f6a6b343724d7f6f879167d3d72` |
+| Patched `services/listen_dnsport.c` | `5b4ddd107848d4d9f3ebc94bfbad8d287342a9f11d28ef0e93337cfe56bd9dcc` |
+| `listen-inherited-fds-c.patch` | `152dbdcab44be0317e5758de979ef523e2746285c0d40cf88eeb858be13bff17` |
