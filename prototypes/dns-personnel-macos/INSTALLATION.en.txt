@@ -1,4 +1,4 @@
-KORBEN DNS 0.8.19 — Apple Silicon / macOS 26.0+
+KORBEN DNS 0.8.20 — Apple Silicon / macOS 26.0+
 
 PARTIAL NETWORK FAILURES
 If only some sites fail, the general checks may still pass and automatic
