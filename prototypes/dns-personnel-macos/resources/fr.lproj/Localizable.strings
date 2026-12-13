@@ -570,3 +570,6 @@
 "Appliquer le transport" = "Appliquer le transport";
 "Le secours DNS est en pause tant que le relais est sélectionné. Vos réglages sont conservés." = "Le secours DNS est en pause tant que le relais est sélectionné. Vos réglages sont conservés.";
 "Impossible de démarrer le transport HTTPS. Vérifiez le service et les réglages du relais." = "Impossible de démarrer le transport HTTPS. Vérifiez le service et les réglages du relais.";
+"Une confirmation macOS est requise pour modifier ce réglage sensible." = "Une confirmation macOS est requise pour modifier ce réglage sensible.";
+"Confirmez la modification de ce réglage réseau sensible de KORBEN DNS." = "Confirmez la modification de ce réglage réseau sensible de KORBEN DNS.";
+"Modification annulée." = "Modification annulée.";

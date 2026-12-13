@@ -33,6 +33,8 @@ enum AppLanguage {
             return text("Le relais officiel n’est pas encore disponible.")
         case "RELAY_BRIDGE_UNAVAILABLE":
             return text("Impossible de démarrer le transport HTTPS. Vérifiez le service et les réglages du relais.")
+        case "AUTHORIZATION_REQUIRED":
+            return text("Une confirmation macOS est requise pour modifier ce réglage sensible.")
         default:
             break
         }

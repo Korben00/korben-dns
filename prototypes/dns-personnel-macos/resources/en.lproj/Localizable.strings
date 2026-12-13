@@ -570,3 +570,6 @@
 "Appliquer le transport" = "Apply transport";
 "Le secours DNS est en pause tant que le relais est sélectionné. Vos réglages sont conservés." = "DNS fallback is paused while the relay is selected. Your settings are kept.";
 "Impossible de démarrer le transport HTTPS. Vérifiez le service et les réglages du relais." = "Could not start HTTPS transport. Check the service and the relay settings.";
+"Une confirmation macOS est requise pour modifier ce réglage sensible." = "macOS confirmation is required to change this sensitive setting.";
+"Confirmez la modification de ce réglage réseau sensible de KORBEN DNS." = "Confirm changing this sensitive KORBEN DNS network setting.";
+"Modification annulée." = "Change canceled.";

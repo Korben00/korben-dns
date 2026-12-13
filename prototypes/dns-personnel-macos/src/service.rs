@@ -12,12 +12,28 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 static ACTIVATED_CONTROL: std::sync::OnceLock<UnixListener> = std::sync::OnceLock::new();
+#[cfg(target_os = "macos")]
+static ACTIVATED_MACH: std::sync::OnceLock<crate::mach_control::MachServer> =
+    std::sync::OnceLock::new();
 unsafe extern "C" {
     fn launch_activate_socket(
         name: *const libc::c_char,
         fds: *mut *mut libc::c_int,
         count: *mut usize,
     ) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn activate_mach() -> Result<()> {
+    let server = crate::mach_control::MachServer::check_in(LABEL)?;
+    ACTIVATED_MACH
+        .set(server)
+        .map_err(|_| "Mach control service already activated".into())
+}
+
+#[cfg(target_os = "macos")]
+pub fn mach_control() -> Option<&'static crate::mach_control::MachServer> {
+    ACTIVATED_MACH.get()
 }
 
 fn activate_control() -> Result<()> {
@@ -564,22 +580,48 @@ pub fn manager(p: &Paths, port: u16, doh: Option<u16>) -> Result<()> {
             status.controller_pid = std::process::id();
             status.updated_at = now();
             runtime::write_status(p, &status)?;
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    if matches!(
-                        crate::ipc::handle(p, stream, false, || Ok(()))?,
-                        crate::ipc::Action::Start | crate::ipc::Action::Restart
-                    ) {
-                        break;
-                    }
-                    if crate::preferences::load(p)?.enabled
-                        && (!is_system(p) || crate::ui_session::alive())
-                    {
-                        break;
+            if is_system(p) {
+                // Drain liveness probes on m.sock in a bounded loop; system
+                // commands arrive exclusively over Mach.
+                for _ in 0..64 {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = crate::ipc::handle(p, stream, false, || Ok(()))?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e.to_string()),
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e.to_string()),
+            } else {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if matches!(
+                            crate::ipc::handle(p, stream, false, || Ok(()))?,
+                            crate::ipc::Action::Start | crate::ipc::Action::Restart
+                        ) {
+                            break;
+                        }
+                        if crate::preferences::load(p)?.enabled {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(mach) = mach_control() {
+                if matches!(
+                    crate::ipc::handle_mach(p, mach, false, || Ok(()))?,
+                    crate::ipc::Action::Start | crate::ipc::Action::Restart
+                ) {
+                    break;
+                }
+                if crate::preferences::load(p)?.enabled
+                    && (!is_system(p) || crate::ui_session::alive())
+                {
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -687,7 +729,7 @@ pub fn launch_plist(
         .chain(args.iter().cloned())
         .map(|s| format!("<string>{}</string>", xml(&s)))
         .collect::<String>();
-    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{}</string><key>ProgramArguments</key><array>{args}</array><key>RunAtLoad</key><false/><key>Sockets</key><dict><key>Control</key><dict><key>SockPathName</key><string>{}</string><key>SockPathOwner</key><integer>{owner}</integer><key>SockPathMode</key><integer>384</integer></dict></dict><key>ThrottleInterval</key><integer>2</integer><key>ExitTimeOut</key><integer>10</integer><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string><key>Umask</key><integer>63</integer></dict></plist>\n", xml(label), xml(&paths().socket().to_string_lossy()), xml(&log.to_string_lossy()), xml(&log.to_string_lossy()))
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array>{args}</array><key>RunAtLoad</key><false/><key>MachServices</key><dict><key>{label}</key><true/></dict><key>Sockets</key><dict><key>Control</key><dict><key>SockPathName</key><string>{}</string><key>SockPathOwner</key><integer>{owner}</integer><key>SockPathMode</key><integer>384</integer></dict></dict><key>ThrottleInterval</key><integer>2</integer><key>ExitTimeOut</key><integer>10</integer><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string><key>Umask</key><integer>63</integer></dict></plist>\n", xml(&paths().socket().to_string_lossy()), xml(&log.to_string_lossy()), xml(&log.to_string_lossy()), label = xml(label))
 }
 fn root_required() -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
@@ -849,6 +891,7 @@ pub fn install(source: &Path, uid: u32, source_state: &Path) -> Result<()> {
         .map_err(|e| e.to_string())?;
     chown(&p.state.join("launchd.log"), uid, gid)?;
     mode(&p.state.join("launchd.log"), 0o600)?;
+    crate::authorization::install_right(&p)?;
     atomic_write(Path::new(PLIST), plist.as_bytes())?;
     mode(Path::new(PLIST), 0o644)?;
     capture(
@@ -870,6 +913,8 @@ pub fn run() -> Result<()> {
     protected(&p.project.join("dns-personnel"))?;
     protected(&p.state)?;
     activate_control()?;
+    #[cfg(target_os = "macos")]
+    activate_mach()?;
     let old = root::load(&p).ok();
     if old.as_ref().is_none_or(|r| r.meta.expires_at <= now() + 10) {
         match root::fetch(&p, old.as_ref().map(|r| &r.meta)).and_then(|v| root::promote(&p, v)) {
@@ -936,7 +981,14 @@ macro_rules! developer_id {
         )
     };
 }
-pub(crate) const APP_REQUIREMENT: &str = developer_id!("info.korben.dnspersonnel.prototype");
+#[cfg(test)]
+pub(crate) const APP_BUILD: &str = env!("KORBEN_DNS_MACOS_BUILD");
+pub(crate) const APP_REQUIREMENT: &str = concat!(
+    developer_id!("info.korben.dnspersonnel.prototype"),
+    " and info[CFBundleVersion] = \"",
+    env!("KORBEN_DNS_MACOS_BUILD"),
+    "\""
+);
 const HELPER_REQUIREMENT: &str = developer_id!("info.korben.dnspersonnel.prototype.controller");
 
 fn shell_quote(s: &str) -> String {
@@ -1084,6 +1136,7 @@ pub fn dispatch(args: &[String]) -> Result<bool> {
             // The daemon's files go away only once it is gone: deleting them
             // under it slows its exit, and the next install fails to bootstrap.
             unloaded()?;
+            let _ = crate::authorization::remove_right(&p);
             fs::remove_file(PLIST).map_err(|e| e.to_string())?;
             fs::remove_dir_all(BASE).map_err(|e| e.to_string())?;
         }
@@ -1144,10 +1197,20 @@ mod tests {
             501,
         );
         assert!(!s.contains("<key>KeepAlive</key>"));
+        assert!(s.contains("<key>MachServices</key><dict><key>info.korben.dnspersonnel.resolver</key><true/></dict>"));
         assert!(s.contains("<key>Sockets</key>"));
         assert!(s.contains("<key>SockPathOwner</key><integer>501</integer>"));
         assert!(!s.contains("/bin/sh"));
         assert!(s.contains("<key>RunAtLoad</key><false/>"));
+    }
+
+    #[test]
+    fn app_requirement_pins_the_exact_macos_build() {
+        let needle = format!("info[CFBundleVersion] = \"{APP_BUILD}\"");
+        assert!(
+            APP_REQUIREMENT.contains(&needle),
+            "APP_REQUIREMENT must pin the exact build: {APP_REQUIREMENT}"
+        );
     }
     #[test]
     fn a_claim_during_engine_repair_waits_for_current_ready_status() {

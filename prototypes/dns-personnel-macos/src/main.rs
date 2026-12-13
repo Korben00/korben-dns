@@ -96,6 +96,7 @@ fn execute() -> Result<()> {
                         65536,
                     )?)
                     .map_err(|e| e.to_string())?,
+                    authorization: None,
                 },
                 "start" => Request::Start,
                 "refresh-root" => Request::RefreshRoot,

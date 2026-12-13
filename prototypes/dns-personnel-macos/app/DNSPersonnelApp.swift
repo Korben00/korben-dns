@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Darwin
+import Security
 import ServiceManagement
 
 struct RootInfo: Decodable { let serial: UInt32; let expires_at: Double }
@@ -348,6 +349,215 @@ enum PowerAction {
     }
 }
 
+enum ProcessHardening {
+    /// Clears inherited task and thread exception ports as early as possible
+    /// after launch so a same-user parent cannot abuse exception handling.
+    static func resetExceptionPorts() {
+        let types: [Int32] = [
+            EXC_BAD_ACCESS, EXC_BAD_INSTRUCTION, EXC_ARITHMETIC, EXC_EMULATION,
+            EXC_SOFTWARE, EXC_BREAKPOINT, EXC_SYSCALL, EXC_MACH_SYSCALL,
+            EXC_RPC_ALERT, EXC_RESOURCE, EXC_GUARD, EXC_CORPSE_NOTIFY,
+        ]
+        let mask = types.reduce(exception_mask_t(0)) { $0 | (1 << exception_mask_t($1)) }
+        _ = task_set_exception_ports(mach_task_self_, mask, mach_port_t(MACH_PORT_NULL), EXCEPTION_DEFAULT, THREAD_STATE_NONE)
+        let thread = mach_thread_self()
+        _ = thread_set_exception_ports(thread, mask, mach_port_t(MACH_PORT_NULL), EXCEPTION_DEFAULT, THREAD_STATE_NONE)
+        mach_port_deallocate(mach_task_self_, thread)
+    }
+}
+
+enum MachControl {
+    static let serviceName = "info.korben.dnspersonnel.resolver"
+    static let requestID: Int32 = 4242
+    static let replyID: Int32 = 4342
+    static let maxRequestBytes = 65_536
+    static let maxReplyBytes = 262_144
+    static let bootstrapUnknownService: kern_return_t = 1102
+
+    private typealias BootstrapLookUpFn = @convention(c) (mach_port_t, UnsafePointer<CChar>, UnsafeMutablePointer<mach_port_t>) -> kern_return_t
+
+    private static let bootstrapLookUp: BootstrapLookUpFn? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "bootstrap_look_up") else { return nil }
+        return unsafeBitCast(symbol, to: BootstrapLookUpFn.self)
+    }()
+
+    static func lookupService(_ name: String = serviceName) throws -> mach_port_t {
+        guard let lookup = bootstrapLookUp else { throw POSIXError(.ENOSYS) }
+        var port = mach_port_t(MACH_PORT_NULL)
+        let kr = name.withCString { lookup(bootstrap_port, $0, &port) }
+        if kr == bootstrapUnknownService {
+            // Unloaded job or not bootstrapped yet: keep the same ENOENT
+            // semantics that service-start expects for its admin fallback.
+            throw POSIXError(.ENOENT)
+        }
+        guard kr == KERN_SUCCESS, port != mach_port_t(MACH_PORT_NULL) else {
+            throw POSIXError(.ECONNREFUSED)
+        }
+        return port
+    }
+
+    static func exchange(service: mach_port_t, payload: Data, timeoutMS: UInt32, requireRootReply: Bool = true) throws -> Data {
+        guard payload.count <= maxRequestBytes else { throw POSIXError(.EMSGSIZE) }
+        var replyPort = mach_port_t(MACH_PORT_NULL)
+        var kr = mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &replyPort)
+        guard kr == KERN_SUCCESS else { throw POSIXError(.EIO) }
+        defer { mach_port_mod_refs(mach_task_self_, replyPort, MACH_PORT_RIGHT_RECEIVE, -1) }
+
+        let headerSize = MemoryLayout<mach_msg_header_t>.size
+        let sendSize = (headerSize + 4 + payload.count + 3) & ~3
+        var request = [UInt8](repeating: 0, count: sendSize)
+        request.withUnsafeMutableBytes { raw in
+            let header = raw.baseAddress!.assumingMemoryBound(to: mach_msg_header_t.self)
+            header.pointee.msgh_bits = UInt32(MACH_MSG_TYPE_COPY_SEND) | (UInt32(MACH_MSG_TYPE_MAKE_SEND_ONCE) << 8)
+            header.pointee.msgh_size = mach_msg_size_t(sendSize)
+            header.pointee.msgh_remote_port = service
+            header.pointee.msgh_local_port = replyPort
+            header.pointee.msgh_id = requestID
+            var length = UInt32(payload.count).littleEndian
+            withUnsafeBytes(of: &length) { raw.baseAddress!.advanced(by: headerSize).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+            payload.withUnsafeBytes { bytes in
+                if let base = bytes.baseAddress, payload.count > 0 {
+                    raw.baseAddress!.advanced(by: headerSize + 4).copyMemory(from: base, byteCount: payload.count)
+                }
+            }
+        }
+        kr = request.withUnsafeMutableBytes { raw in
+            mach_msg(raw.baseAddress!.assumingMemoryBound(to: mach_msg_header_t.self),
+                     MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                     mach_msg_size_t(sendSize), 0, mach_port_name_t(MACH_PORT_NULL), 2000, mach_port_name_t(MACH_PORT_NULL))
+        }
+        if kr == MACH_SEND_TIMED_OUT || kr == MACH_SEND_INTERRUPTED {
+            // XNU pseudo-receives the failed send back into `request`, leaving
+            // an extra send reference on `remote` and a fresh send-once right in
+            // `msgh_local_port` that `mach_msg_destroy` does not release.
+            request.withUnsafeMutableBytes { raw in
+                let headerPtr = raw.baseAddress!.assumingMemoryBound(to: mach_msg_header_t.self)
+                let localPort = headerPtr.pointee.msgh_local_port
+                let localType = (headerPtr.pointee.msgh_bits & UInt32(MACH_MSGH_BITS_LOCAL_MASK)) >> 8
+                mach_msg_destroy(headerPtr)
+                if localPort != mach_port_t(MACH_PORT_NULL),
+                   localPort != replyPort,
+                   localType == UInt32(MACH_MSG_TYPE_PORT_SEND_ONCE) || localType == UInt32(MACH_MSG_TYPE_PORT_SEND) {
+                    mach_port_deallocate(mach_task_self_, localPort)
+                }
+            }
+            if kr == MACH_SEND_TIMED_OUT { throw POSIXError(.ETIMEDOUT) }
+            throw POSIXError(.EINTR)
+        }
+        if kr == MACH_SEND_INVALID_DEST { throw POSIXError(.ECONNREFUSED) }
+        guard kr == KERN_SUCCESS else { throw POSIXError(.EIO) }
+
+        let auditSize = MemoryLayout<mach_msg_audit_trailer_t>.size
+        let capacity = headerSize + 4 + maxReplyBytes + 4 + auditSize + 64
+        var buffer = [UInt8](repeating: 0, count: capacity)
+        let auditOption = Int32(bitPattern: UInt32(MACH_MSG_TRAILER_FORMAT_0) << 28) | (Int32(MACH_RCV_TRAILER_AUDIT) << 24)
+        kr = buffer.withUnsafeMutableBytes { raw in
+            mach_msg(raw.baseAddress!.assumingMemoryBound(to: mach_msg_header_t.self),
+                     MACH_RCV_MSG | MACH_RCV_TIMEOUT | auditOption,
+                     0, mach_msg_size_t(capacity), replyPort, timeoutMS, mach_port_name_t(MACH_PORT_NULL))
+        }
+        if kr == MACH_RCV_TIMED_OUT { throw POSIXError(.ETIMEDOUT) }
+        guard kr == KERN_SUCCESS else { throw POSIXError(.EIO) }
+
+        return try buffer.withUnsafeMutableBytes { raw in
+            let headerPtr = raw.baseAddress!.assumingMemoryBound(to: mach_msg_header_t.self)
+            // Always destroy any unexpected remote/voucher/descriptor rights on
+            // every exit path; `mach_msg_destroy` leaves `replyPort` untouched.
+            defer { mach_msg_destroy(headerPtr) }
+            let header = headerPtr.pointee
+            let total = Int(header.msgh_size)
+            guard header.msgh_bits & UInt32(MACH_MSGH_BITS_COMPLEX) == 0,
+                  header.msgh_id == replyID,
+                  total >= headerSize + 4,
+                  total <= capacity - auditSize
+            else {
+                throw POSIXError(.EPROTO)
+            }
+            let trailerOffset = (total + 3) & ~3
+            guard trailerOffset + auditSize <= capacity else {
+                throw POSIXError(.EPROTO)
+            }
+            let audit = raw.loadUnaligned(fromByteOffset: trailerOffset, as: mach_msg_audit_trailer_t.self)
+            guard audit.msgh_trailer_type == mach_msg_trailer_type_t(MACH_MSG_TRAILER_FORMAT_0),
+                  Int(audit.msgh_trailer_size) >= auditSize
+            else {
+                throw POSIXError(.EPROTO)
+            }
+            if requireRootReply && audit.msgh_audit.val.1 != 0 {
+                throw POSIXError(.EACCES)
+            }
+            let length = Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: headerSize, as: UInt32.self)))
+            guard length <= maxReplyBytes, headerSize + 4 + length <= total else {
+                throw POSIXError(.EMSGSIZE)
+            }
+            return Data(bytes: raw.baseAddress!.advanced(by: headerSize + 4), count: length)
+        }
+    }
+
+    static func send(payload: Data, timeoutMS: UInt32) throws -> Data {
+        let service = try lookupService()
+        defer { mach_port_deallocate(mach_task_self_, service) }
+        return try exchange(service: service, payload: payload, timeoutMS: timeoutMS, requireRootReply: true)
+    }
+}
+
+enum SensitiveChangeAuthorization {
+    static let rightName = "info.korben.dnspersonnel.configure"
+
+    static func requiresAuthorization(from old: Preferences, to new: Preferences) -> Bool {
+        old.relay != new.relay
+            || old.encrypted_fallback != new.encrypted_fallback
+            || old.encrypted_fallback_always != new.encrypted_fallback_always
+            || old.share_lan != new.share_lan
+    }
+
+    static func withExternalFormHex<T>(prompt: String, body: (String) throws -> T) throws -> T {
+        var authRef: AuthorizationRef?
+        let createStatus = AuthorizationCreate(nil, nil, [], &authRef)
+        guard createStatus == errAuthorizationSuccess, let auth = authRef else {
+            throw NSError(domain: "DNSPersonnel", code: Int(createStatus), userInfo: [NSLocalizedDescriptionKey: AppLanguage.serviceMessage("AUTHORIZATION_REQUIRED")])
+        }
+        defer { AuthorizationFree(auth, [.destroyRights]) }
+
+        let copyStatus: OSStatus = rightName.withCString { cRight in
+            prompt.withCString { cPrompt in
+                kAuthorizationEnvironmentPrompt.withCString { cPromptKey in
+                    var rightItem = AuthorizationItem(name: cRight, valueLength: 0, value: nil, flags: 0)
+                    var envItem = AuthorizationItem(name: cPromptKey, valueLength: strlen(cPrompt), value: UnsafeMutableRawPointer(mutating: cPrompt), flags: 0)
+                    return withUnsafeMutablePointer(to: &rightItem) { rightPtr in
+                        withUnsafeMutablePointer(to: &envItem) { envPtr in
+                            var rights = AuthorizationRights(count: 1, items: rightPtr)
+                            var environment = AuthorizationEnvironment(count: 1, items: envPtr)
+                            return AuthorizationCopyRights(auth, &rights, &environment, [.interactionAllowed, .extendRights], nil)
+                        }
+                    }
+                }
+            }
+        }
+        if copyStatus == errAuthorizationCanceled {
+            throw NSError(domain: "DNSPersonnel", code: Int(copyStatus), userInfo: [NSLocalizedDescriptionKey: L("Modification annulée.")])
+        }
+        guard copyStatus == errAuthorizationSuccess else {
+            throw NSError(domain: "DNSPersonnel", code: Int(copyStatus), userInfo: [NSLocalizedDescriptionKey: AppLanguage.serviceMessage("AUTHORIZATION_REQUIRED")])
+        }
+
+        var externalForm = AuthorizationExternalForm()
+        let formStatus = AuthorizationMakeExternalForm(auth, &externalForm)
+        guard formStatus == errAuthorizationSuccess else {
+            throw NSError(domain: "DNSPersonnel", code: Int(formStatus), userInfo: [NSLocalizedDescriptionKey: AppLanguage.serviceMessage("AUTHORIZATION_REQUIRED")])
+        }
+        defer {
+            _ = withUnsafeMutableBytes(of: &externalForm) { raw in
+                raw.initializeMemory(as: UInt8.self, repeating: 0)
+            }
+        }
+        let hex = withUnsafeBytes(of: &externalForm.bytes) { raw in
+            raw.map { String(format: "%02x", $0) }.joined()
+        }
+        return try body(hex)
+    }
+}
+
 enum Bridge {
     static let resources = Bundle.main.resourceURL!
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? L("inconnue")
@@ -362,45 +572,13 @@ enum Bridge {
         var request = fields
         request["op"] = operation
         let payload = try JSONSerialization.data(withJSONObject: request)
-        guard payload.count <= 65536 else { throw POSIXError(.EMSGSIZE) }
-        let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard descriptor >= 0 else { throw POSIXError(.ENOTSOCK) }
-        defer { Darwin.close(descriptor) }
-        var timeout = timeval(tv_sec: operation == "configure" ? 20 : 5, tv_usec: 0)
-        var enabled: Int32 = 1
-        guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0,
-              setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout.size(ofValue: enabled))) == 0,
-              setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
-              setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
-        else { throw POSIXError(.EIO) }
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        let path = "/Library/Application Support/DNSPersonnel/state/m.sock".utf8CString
-        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.map { UInt8(bitPattern: $0) }) }
-        let connected = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard connected == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        try payload.withUnsafeBytes { bytes in
-            var offset = 0
-            while offset < bytes.count {
-                let count = Darwin.write(descriptor, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
-                guard count > 0 else { throw POSIXError(.EIO) }
-                offset += count
-            }
-        }
-        guard Darwin.shutdown(descriptor, SHUT_WR) == 0 else { throw POSIXError(.EIO) }
-        var reply = Data()
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        while true {
-            let count = Darwin.read(descriptor, &buffer, buffer.count)
-            guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-            if count == 0 { break }
-            guard reply.count + count <= 262144 else { throw POSIXError(.EMSGSIZE) }
-            reply.append(contentsOf: buffer.prefix(count))
+        guard payload.count <= MachControl.maxRequestBytes else { throw POSIXError(.EMSGSIZE) }
+        let timeoutMS: UInt32 = operation == "configure" ? 20_000 : 5_000
+        let reply: Data
+        do {
+            reply = try MachControl.send(payload: payload, timeoutMS: timeoutMS)
+        } catch let error as POSIXError where error.code == .ETIMEDOUT {
+            throw NSError(domain: "DNSPersonnel", code: Int(POSIXErrorCode.ETIMEDOUT.rawValue), userInfo: [NSLocalizedDescriptionKey: AppLanguage.serviceMessage("Le service DNS est occupé ou ne répond pas encore. Nouvelle vérification automatique…")])
         }
         guard let object = try JSONSerialization.jsonObject(with: reply) as? [String: Any] else { throw POSIXError(.EPROTO) }
         if let message = object["error"] as? String {
@@ -459,9 +637,17 @@ enum Bridge {
         }
         return data
     }
-    static func configure(_ value: Preferences) throws {
+    static func configure(_ value: Preferences, requireUserAuthorization: Bool = false) throws {
         let preferences = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
-        _ = try control("configure", ["preferences": preferences])
+        if requireUserAuthorization {
+            try SensitiveChangeAuthorization.withExternalFormHex(
+                prompt: L("Confirmez la modification de ce réglage réseau sensible de KORBEN DNS.")
+            ) { authorizationHex in
+                _ = try control("configure", ["preferences": preferences, "authorization": authorizationHex])
+            }
+        } else {
+            _ = try control("configure", ["preferences": preferences])
+        }
     }
     // RFC 6761 section 6.2 requires system APIs to pass .test to their resolver.
     // A unique label prevents a cached response from passing this check.
@@ -1031,7 +1217,7 @@ enum ResolutionKind: Equatable {
             busy = false; await refresh()
         }
     }
-    func save(_ value: Preferences, configure: @escaping @Sendable (Preferences) throws -> Void = { try Bridge.configure($0) }, failure: ((String) -> Void)? = nil, completion: ((Bool) -> Void)? = nil) {
+    func save(_ value: Preferences, configure: (@Sendable (Preferences) throws -> Void)? = nil, failure: ((String) -> Void)? = nil, completion: ((Bool) -> Void)? = nil) {
         guard canEditPreferences else {
             let message = controlReady ? L("Réglages non vérifiés. Réessayez après la prochaine lecture du service.") : L("Activez d’abord KORBEN DNS avec le bouton principal.")
             if let failure { failure(message) } else { error = message }
@@ -1041,13 +1227,17 @@ enum ResolutionKind: Equatable {
         var normalized = value
         if normalized.encrypted_fallback == nil { normalized.encrypted_fallback_always = false }
         let target = normalized
+        let needsAuth = SensitiveChangeAuthorization.requiresAuthorization(from: prefs, to: target)
+        let applyConfig: @Sendable (Preferences) throws -> Void = configure ?? {
+            try Bridge.configure($0, requireUserAuthorization: needsAuth)
+        }
         // A poll started before this write cannot later replace the accepted
         // preferences, even if configure finishes before that read returns.
         powerGeneration += 1
         busy = true; error = nil
         Task {
             var saved = false
-            do { try await Task.detached { try configure(target) }.value; prefs = target; saved = true }
+            do { try await Task.detached { try applyConfig(target) }.value; prefs = target; saved = true }
             catch { if let failure { failure(error.localizedDescription) } else { self.error = error.localizedDescription } }
             completion?(saved)
             busy = false; await refresh()
@@ -1608,6 +1798,9 @@ struct Popover: View {
 @main struct DNSPersonnelApp: App {
     @NSApplicationDelegateAdaptor(LaunchDelegate.self) private var delegate
     @StateObject private var model = Model(pollingEnabled: !LaunchDelegate.isDiagnostic)
+    init() {
+        ProcessHardening.resetExceptionPorts()
+    }
     var body: some Scene {
         MenuBarExtra("KORBEN DNS", systemImage: model.menuBarSymbol) { Popover(model: model).environment(\.locale, AppLanguage.locale) }.menuBarExtraStyle(.window)
     }

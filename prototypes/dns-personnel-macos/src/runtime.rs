@@ -1187,8 +1187,8 @@ pub fn serve(
                 .as_mut()
                 .is_some_and(|child| child.try_wait().ok().flatten().is_some());
             if engine_stopped { value.resolver_metrics = None; }
-            match listener.accept() {
-                Ok((stream, _)) => match crate::ipc::handle(paths, stream, true, || {
+            let ipc_action = {
+                let mut reload_cb = || -> Result<()> {
                     let prefs = crate::preferences::load(paths)?;
                     value.updated_at = now();
                     write_current(paths, &mut value)?;
@@ -1219,32 +1219,58 @@ pub fn serve(
                     }
                     applied_zones = prefs.zones;
                     Ok(())
-                })? {
-                    crate::ipc::Action::Stop => break,
-                    crate::ipc::Action::RestartTransport => {
-                        // Do not leave a Direct engine answering while a relay
-                        // selection waits for its fresh isolated process.
-                        let _ = control(paths, &["stop"]);
-                        if let Some(child) = guard.as_mut() {
-                            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-                                unsafe { libc::kill(child.id() as i32, libc::SIGTERM); }
+                };
+                let mut action = if crate::service::is_system(paths) {
+                    for _ in 0..64 {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let _ = crate::ipc::handle(paths, stream, true, &mut reload_cb)?;
                             }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(error) => return Err(error.to_string()),
                         }
-                        modes = crate::mode_control::ModeController::default();
-                        recursive_health.engine_changed();
-                        value.running = false;
-                        value.health = recursive_health.view.clone();
-                        value.phase = "recovering".into();
-                        repair.request();
-                        repair.next = None;
-                        write_current(paths, &mut value)?;
                     }
-                    crate::ipc::Action::Restart => repair.request(),
-                    crate::ipc::Action::RefreshRoot => next_refresh = 0,
-                    _ => {}
-                },
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error.to_string()),
+                    crate::ipc::Action::None
+                } else {
+                    match listener.accept() {
+                        Ok((stream, _)) => crate::ipc::handle(paths, stream, true, &mut reload_cb)?,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            crate::ipc::Action::None
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                };
+                #[cfg(target_os = "macos")]
+                if action == crate::ipc::Action::None {
+                    if let Some(mach) = crate::service::mach_control() {
+                        action = crate::ipc::handle_mach(paths, mach, true, &mut reload_cb)?;
+                    }
+                }
+                action
+            };
+            match ipc_action {
+                crate::ipc::Action::Stop => break,
+                crate::ipc::Action::RestartTransport => {
+                    // Do not leave a Direct engine answering while a relay
+                    // selection waits for its fresh isolated process.
+                    let _ = control(paths, &["stop"]);
+                    if let Some(child) = guard.as_mut() {
+                        if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                            unsafe { libc::kill(child.id() as i32, libc::SIGTERM); }
+                        }
+                    }
+                    modes = crate::mode_control::ModeController::default();
+                    recursive_health.engine_changed();
+                    value.running = false;
+                    value.health = recursive_health.view.clone();
+                    value.phase = "recovering".into();
+                    repair.request();
+                    repair.next = None;
+                    write_current(paths, &mut value)?;
+                }
+                crate::ipc::Action::Restart => repair.request(),
+                crate::ipc::Action::RefreshRoot => next_refresh = 0,
+                _ => {}
             }
             let prefs = crate::preferences::load(paths)?;
             let manage = prefs.manage_system_dns && crate::preferences::managed(paths);

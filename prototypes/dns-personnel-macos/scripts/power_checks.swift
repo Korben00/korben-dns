@@ -875,6 +875,78 @@ final class SnapshotFixture: @unchecked Sendable {
             try require(DNSFilterInput.blockRule(input) == nil, "Unsafe or unsupported block rule accepted: \(input)")
         }
         tests.append("Personal filter forms normalize duplicates, reject unsupported patterns and migrate old settings without data loss")
+        ProcessHardening.resetExceptionPorts()
+        let p1Base = Preferences()
+        var p1Routine = p1Base
+        p1Routine.enabled = false; p1Routine.manage_system_dns = false; p1Routine.activity_until = 99
+        p1Routine.zones = [PrivateZone(suffix: "lab", records: [])]
+        p1Routine.filtering.enabled = true
+        try require(!SensitiveChangeAuthorization.requiresAuthorization(from: p1Base, to: p1Routine), "Routine settings must not require authorization")
+        var p1Lan = p1Base; p1Lan.share_lan = true
+        try require(SensitiveChangeAuthorization.requiresAuthorization(from: p1Base, to: p1Lan), "share_lan must require authorization")
+        var p1Relay = p1Base; p1Relay.relay = RelayPreferences(mode: .custom, url: "https://relay.example.net", bootstrap_ip: "198.51.100.10")
+        try require(SensitiveChangeAuthorization.requiresAuthorization(from: p1Base, to: p1Relay), "relay change must require authorization")
+        var p1Fallback = p1Base; p1Fallback.encrypted_fallback = EncryptedUpstream(label: "Quad9", tls_name: "dns10.quad9.net", addresses: ["9.9.9.10"], port: 853, country: "CH", client_subnet: false)
+        try require(SensitiveChangeAuthorization.requiresAuthorization(from: p1Base, to: p1Fallback), "encrypted_fallback change must require authorization")
+        var p1Forced = p1Fallback; p1Forced.encrypted_fallback_always = true
+        try require(SensitiveChangeAuthorization.requiresAuthorization(from: p1Fallback, to: p1Forced), "encrypted_fallback_always change must require authorization")
+        var lookupFailedWithENOENT = false
+        do {
+            _ = try MachControl.lookupService("info.korben.dnspersonnel.missing.\(UUID().uuidString)")
+        } catch let error as POSIXError where error.code == .ENOENT {
+            lookupFailedWithENOENT = true
+        }
+        try require(lookupFailedWithENOENT, "Missing Mach service lookup must map BOOTSTRAP_UNKNOWN_SERVICE to ENOENT")
+        // Exercise MachControl.exchange against an in-process test server running as non-root.
+        var rawTestPort = mach_port_t(MACH_PORT_NULL)
+        try require(mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &rawTestPort) == KERN_SUCCESS, "Failed to allocate test Mach port")
+        try require(mach_port_insert_right(mach_task_self_, rawTestPort, rawTestPort, mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS, "Failed to insert test send right")
+        let testPort = rawTestPort
+        defer {
+            mach_port_deallocate(mach_task_self_, testPort)
+            mach_port_mod_refs(mach_task_self_, testPort, MACH_PORT_RIGHT_RECEIVE, -1)
+        }
+        let responder: @Sendable (Int32) -> Void = { replyID in
+            let headerSize = MemoryLayout<mach_msg_header_t>.size
+            var rcv = [UInt8](repeating: 0, count: 4096)
+            let kr = rcv.withUnsafeMutableBytes { raw in
+                mach_msg(raw.baseAddress!.assumingMemoryBound(to: mach_msg_header_t.self), MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, 4096, testPort, 2000, mach_port_name_t(MACH_PORT_NULL))
+            }
+            guard kr == KERN_SUCCESS else { return }
+            let replyPort: mach_port_t = rcv.withUnsafeBytes { $0.load(as: mach_msg_header_t.self).msgh_remote_port }
+            let body = Array(#"{"ok":true}"#.utf8)
+            let sendSize = (headerSize + 4 + body.count + 3) & ~3
+            var reply = [UInt8](repeating: 0, count: sendSize)
+            reply.withUnsafeMutableBytes { raw in
+                let header = raw.baseAddress!.assumingMemoryBound(to: mach_msg_header_t.self)
+                header.pointee.msgh_bits = UInt32(MACH_MSG_TYPE_MOVE_SEND_ONCE)
+                header.pointee.msgh_size = mach_msg_size_t(sendSize)
+                header.pointee.msgh_remote_port = replyPort
+                header.pointee.msgh_local_port = mach_port_t(MACH_PORT_NULL)
+                header.pointee.msgh_id = replyID
+                var len = UInt32(body.count).littleEndian
+                withUnsafeBytes(of: &len) { raw.baseAddress!.advanced(by: headerSize).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+                body.withUnsafeBytes { raw.baseAddress!.advanced(by: headerSize + 4).copyMemory(from: $0.baseAddress!, byteCount: body.count) }
+            }
+            _ = reply.withUnsafeMutableBytes { raw in
+                mach_msg(raw.baseAddress!.assumingMemoryBound(to: mach_msg_header_t.self), MACH_SEND_MSG | MACH_SEND_TIMEOUT, mach_msg_size_t(sendSize), 0, mach_port_name_t(MACH_PORT_NULL), 1000, mach_port_name_t(MACH_PORT_NULL))
+            }
+        }
+        let t1 = Task.detached { responder(MachControl.replyID) }
+        var rejectedNonRoot = false
+        do {
+            _ = try MachControl.exchange(service: testPort, payload: Data(#"{"op":"inspect"}"#.utf8), timeoutMS: 2000, requireRootReply: true)
+        } catch let error as POSIXError where error.code == .EACCES {
+            rejectedNonRoot = true
+        }
+        await t1.value
+        try require(rejectedNonRoot, "Non-root Mach reply was unexpectedly accepted when root was required")
+        let t2 = Task.detached { responder(MachControl.replyID) }
+        let okReply = try MachControl.exchange(service: testPort, payload: Data(#"{"op":"inspect"}"#.utf8), timeoutMS: 2000, requireRootReply: false)
+        await t2.value
+        try require(String(decoding: okReply, as: UTF8.self) == #"{"ok":true}"#, "MachControl round-trip reply mismatch")
+        try require(AppLanguage.serviceMessage("AUTHORIZATION_REQUIRED").contains("confirmation"), "AUTHORIZATION_REQUIRED message missing")
+        tests.append("Mach control verifies root reply audit token, maps unknown service to ENOENT, resets exception ports and gates sensitive preferences")
         let result: [String: Any] = ["version": ProcessInfo.processInfo.environment["KORBEN_DNS_TEST_VERSION"] ?? "test", "tests": tests, "scope": "Actual power, quit, settings and private-domain actions with injected replies. No system service, DNS or keychain mutation."]
         print(String(data: try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]), encoding: .utf8)!)
     }

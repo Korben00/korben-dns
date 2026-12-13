@@ -111,7 +111,8 @@ def main():
                    "-debug-prefix-map", f"{Path.home()}=/usr/src/user",
                    "-file-prefix-map", f"{source_root}=/usr/src/korben-dns",
                    "-debug-prefix-map", f"{source_root}=/usr/src/korben-dns"]
-    run("swiftc", "-parse-as-library", "-O", "-target", f"{arch}-apple-macosx26.0", "-sdk", sdk,
+    app_arch = "arm64e" if arch == "arm64" else arch
+    run("swiftc", "-parse-as-library", "-O", "-target", f"{app_arch}-apple-macosx26.0", "-sdk", sdk,
         "-module-cache-path", module_cache, *swift_paths,
         PROJECT / "app/DNSPersonnelApp.swift", PROJECT / "app/Localization.swift", PROJECT / "app/DoHTrust.swift", PROJECT / "app/KorbenBrand.swift", PROJECT / "app/SettingsView.swift", PROJECT / "app/AppearanceChecks.swift", "-o", mac / "DNSPersonnel", "-framework", "SwiftUI", "-framework", "AppKit", "-framework", "Security")
     binaries.append(mac / "DNSPersonnel")
@@ -165,17 +166,24 @@ def main():
     options = [] if identity == "-" else ["--options", "runtime", "--timestamp"]
     helper = resources / "dns-personnel"
     helper_id = info["CFBundleIdentifier"] + ".controller"
+    gui_binary = mac / info["CFBundleExecutable"]
+    app_entitlements = PROJECT / "resources/entitlements/DNSPersonnel.entitlements"
+    launch_constraint_parent = PROJECT / "resources/entitlements/LaunchConstraintParent.plist"
+    app_hardening = ["--entitlements", app_entitlements, "--launch-constraint-parent", launch_constraint_parent]
     for binary in reversed(binaries):
+        if binary == gui_binary:
+            continue
         identifier = ["--identifier", helper_id] if binary == helper else []
         run("codesign", "--force", *options, *identifier, "--sign", identity, binary)
-    run("codesign", "--force", *options, "--sign", identity, APP)
+    run("codesign", "--force", *options, *app_hardening, "--sign", identity, APP)
     run("codesign", "--verify", "--deep", "--strict", APP)
     if identity != "-":
-        for target, identifier in [(APP, info["CFBundleIdentifier"]), (helper, helper_id)]:
+        for target, identifier, pin_build in [(APP, info["CFBundleIdentifier"], True), (helper, helper_id, False)]:
+            build_clause = f' and info[CFBundleVersion] = "{release["macos_build"]}"' if pin_build else ""
             requirement = (f'identifier "{identifier}" and anchor apple generic and '
                            'certificate 1[field.1.2.840.113635.100.6.2.6] exists and '
                            'certificate leaf[field.1.2.840.113635.100.6.1.13] exists and '
-                           'certificate leaf[subject.OU] = "7V4Q9TGYG6"')
+                           f'certificate leaf[subject.OU] = "7V4Q9TGYG6"{build_clause}')
             run("/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, target)
     expected = mac / info["CFBundleExecutable"]
     if not expected.is_file() or not os.access(expected, os.X_OK):

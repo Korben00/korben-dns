@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod authorization;
 pub mod config;
 pub mod encrypted_fallback;
 mod engine_user;
@@ -6,6 +7,8 @@ pub(crate) use engine_user::identity as bridge_identity;
 pub mod filtering;
 pub mod health;
 pub mod ipc;
+#[cfg(target_os = "macos")]
+pub mod mach_control;
 pub mod mode_control;
 pub mod network;
 pub mod network_diagnostics;

@@ -28,6 +28,8 @@ pub enum Request {
     },
     Configure {
         preferences: preferences::Preferences,
+        #[serde(default)]
+        authorization: Option<String>,
     },
 }
 #[derive(PartialEq, Eq)]
@@ -113,7 +115,9 @@ fn control_error(error: std::io::Error) -> String {
 
 #[cfg(target_os = "macos")]
 mod identity {
+    #[cfg(test)]
     use std::os::fd::AsRawFd;
+    #[cfg(test)]
     use std::os::unix::net::UnixStream;
     use std::ptr::null;
 
@@ -144,41 +148,78 @@ mod identity {
         }
     }
 
-    pub(super) fn peer(stream: &UnixStream, owner: u32) -> Option<u32> {
-        check_peer(stream, owner, crate::service::APP_REQUIREMENT)
-    }
-
-    fn check_peer(stream: &UnixStream, owner: u32, requirement: &str) -> Option<u32> {
-        let socket = stream.as_raw_fd();
-        let mut token = [0u32; 8];
-        let mut size = std::mem::size_of_val(&token) as libc::socklen_t;
-        let (mut uid, mut gid) = (0, 0);
+    pub(crate) fn verify_audit_token(
+        token: &[u32; 8],
+        owner: u32,
+        requirement: &str,
+    ) -> Option<u32> {
+        // Fast filter before touching Security.framework: reject root/other
+        // local accounts and zero PID immediately.
+        if owner == 0 || token[1] != owner || token[5] == 0 {
+            return None;
+        }
         unsafe {
-            if owner == 0 || libc::getpeereid(socket, &mut uid, &mut gid) != 0 || uid != owner
-                || libc::getsockopt(socket, libc::SOL_LOCAL, libc::LOCAL_PEERTOKEN,
-                    token.as_mut_ptr().cast(), &mut size) != 0
-                || size as usize != std::mem::size_of_val(&token) || token[1] != owner || token[5] == 0
-            {
-                return None;
-            }
-            let data = Owned(CFDataCreate(null(), token.as_ptr().cast(), size as isize));
-            let text = Owned(CFStringCreateWithBytes(null(), requirement.as_ptr(), requirement.len() as isize, 0x08000100, 0));
+            let data = Owned(CFDataCreate(
+                null(),
+                token.as_ptr().cast(),
+                std::mem::size_of_val(token) as isize,
+            ));
+            let text = Owned(CFStringCreateWithBytes(
+                null(),
+                requirement.as_ptr(),
+                requirement.len() as isize,
+                0x08000100,
+                0,
+            ));
             if data.0.is_null() || text.0.is_null() {
                 return None;
             }
-            let attributes = Owned(CFDictionaryCreate(null(), &kSecGuestAttributeAudit, &data.0, 1, null(), null()));
+            let attributes = Owned(CFDictionaryCreate(
+                null(),
+                &kSecGuestAttributeAudit,
+                &data.0,
+                1,
+                null(),
+                null(),
+            ));
             let mut code = Owned(null());
             let mut rule = Owned(null());
             if attributes.0.is_null()
                 || SecCodeCopyGuestWithAttributes(null(), attributes.0, 0, &mut code.0) != 0
                 || code.0.is_null()
                 || SecRequirementCreateWithString(text.0, 0, &mut rule.0) != 0
-                || rule.0.is_null() || SecCodeCheckValidity(code.0, 0, rule.0) != 0
+                || rule.0.is_null()
+                || SecCodeCheckValidity(code.0, 0, rule.0) != 0
             {
                 return None;
             }
             Some(token[5])
         }
+    }
+
+    #[cfg(test)]
+    fn check_peer(stream: &UnixStream, owner: u32, requirement: &str) -> Option<u32> {
+        let socket = stream.as_raw_fd();
+        let mut token = [0u32; 8];
+        let mut size = std::mem::size_of_val(&token) as libc::socklen_t;
+        let (mut uid, mut gid) = (0, 0);
+        unsafe {
+            if owner == 0
+                || libc::getpeereid(socket, &mut uid, &mut gid) != 0
+                || uid != owner
+                || libc::getsockopt(
+                    socket,
+                    libc::SOL_LOCAL,
+                    libc::LOCAL_PEERTOKEN,
+                    token.as_mut_ptr().cast(),
+                    &mut size,
+                ) != 0
+                || size as usize != std::mem::size_of_val(&token)
+            {
+                return None;
+            }
+        }
+        verify_audit_token(&token, owner, requirement)
     }
 
     #[test]
@@ -192,69 +233,34 @@ mod identity {
         let owner = unsafe { libc::getuid() };
         assert_eq!(check_peer(&server, owner, "always"), Some(std::process::id()));
         assert_eq!(check_peer(&server, owner + 1, "always"), None);
-        assert_eq!(peer(&server, owner), None);
+        assert_eq!(check_peer(&server, owner, crate::service::APP_REQUIREMENT), None);
     }
 }
 
-pub fn handle(
+#[cfg(target_os = "macos")]
+pub(crate) use identity::verify_audit_token;
+
+fn dispatch_request(
     paths: &Paths,
-    mut s: UnixStream,
+    data: &[u8],
+    peer: Option<u32>,
+    system_mode: bool,
     active: bool,
-    mut reload: impl FnMut() -> Result<()>,
-) -> Result<Action> {
-    let peer = if crate::service::is_system(paths) {
-        #[cfg(not(target_os = "macos"))]
-        return Ok(Action::None);
-        #[cfg(target_os = "macos")]
-        match crate::service::owner(paths).ok().and_then(|owner| identity::peer(&s, owner)) {
-            Some(pid) => Some(pid),
-            None => return Ok(Action::None),
-        }
-    } else {
-        None::<u32>
-    };
-    s.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_millis(250);
-    let mut data = Vec::new();
-    // Legacy stop sends a newline without closing its write side.
-    let mut buf = [0u8; 4096];
-    loop {
-        match s.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                data.extend_from_slice(&buf[..n]);
-                if data.len() > 65536 {
-                    return Ok(Action::None);
-                }
-                if data == b"stop\n" {
-                    break;
-                }
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => return Ok(Action::None),
-        }
-    }
-    if data.is_empty() {
-        return Ok(Action::None);
-    }
+    reload: &mut impl FnMut() -> Result<()>,
+    verify_auth: &dyn Fn(&[u8; 32]) -> Result<()>,
+) -> Result<(Action, Vec<u8>)> {
     let result: Result<(Action, serde_json::Value)> = (|| {
-        let req = if data == b"stop\n" {
+        let req = if !system_mode && data == b"stop\n" {
             Request::Stop
         } else {
-            serde_json::from_slice(&data).map_err(|_| "Demande de contrôle invalide.".to_owned())?
+            serde_json::from_slice(data).map_err(|_| "Demande de contrôle invalide.".to_owned())?
         };
         let mut action = Action::None;
         match req {
             Request::Inspect => {}
-            Request::DiagnosticSnapshot {} => return Ok((Action::None, diagnostic_snapshot(paths, active)?)),
+            Request::DiagnosticSnapshot {} => {
+                return Ok((Action::None, diagnostic_snapshot(paths, active)?))
+            }
             Request::Attach { pid, start_enabled } => {
                 if peer.is_some_and(|sender| sender != pid) {
                     return Err("Identité de l’application incorrecte.".into());
@@ -339,9 +345,19 @@ pub fn handle(
                 }
                 action = Action::Stop;
             }
-            Request::Configure { preferences: new } => {
+            Request::Configure {
+                preferences: new,
+                authorization,
+            } => {
                 let old = preferences::load(paths)?;
                 let new = new.validate(paths)?;
+                if system_mode && crate::authorization::requires_authorization(&old, &new) {
+                    let hex = authorization
+                        .as_deref()
+                        .ok_or_else(|| crate::authorization::ERROR_REQUIRED.to_owned())?;
+                    let form = crate::authorization::decode_external_form(hex)?;
+                    verify_auth(&form)?;
+                }
                 if active && (!new.enabled || !new.manage_system_dns) {
                     crate::service::release(paths)?;
                 } else if active && !old.manage_system_dns && new.manage_system_dns {
@@ -377,7 +393,7 @@ pub fn handle(
     })();
     let (action, reply) = match result {
         Ok((a, v)) => (a, v),
-        Err(e) => (Action::None, serde_json::json!({"error":e})),
+        Err(e) => (Action::None, serde_json::json!({"error": e})),
     };
     if matches!(action, Action::Restart | Action::RestartTransport | Action::Stop) {
         let mut status = crate::status(paths)?;
@@ -394,6 +410,72 @@ pub fn handle(
         runtime::write_status(paths, &status)?;
     }
     let bytes = serde_json::to_vec(&reply).map_err(|e| e.to_string())?;
+    Ok((action, bytes))
+}
+
+pub fn handle(
+    paths: &Paths,
+    s: UnixStream,
+    active: bool,
+    reload: impl FnMut() -> Result<()>,
+) -> Result<Action> {
+    handle_unix_with_mode(paths, s, crate::service::is_system(paths), active, reload)
+}
+
+fn handle_unix_with_mode(
+    paths: &Paths,
+    mut s: UnixStream,
+    system_mode: bool,
+    active: bool,
+    mut reload: impl FnMut() -> Result<()>,
+) -> Result<Action> {
+    // In system mode, UNIX sockets carry no control commands: m.sock is kept
+    // solely for owner liveness checks, and authenticated commands arrive over
+    // the kernel-stamped Mach service.
+    if system_mode {
+        return Ok(Action::None);
+    }
+    s.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut data = Vec::new();
+    // Legacy stop sends a newline without closing its write side.
+    let mut buf = [0u8; 4096];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&buf[..n]);
+                if data.len() > 65536 {
+                    return Ok(Action::None);
+                }
+                if data == b"stop\n" {
+                    break;
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Ok(Action::None),
+        }
+    }
+    if data.is_empty() {
+        return Ok(Action::None);
+    }
+    let (action, bytes) = dispatch_request(
+        paths,
+        &data,
+        None,
+        false,
+        active,
+        &mut reload,
+        &|_| Ok(()),
+    )?;
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut offset = 0;
     while offset < bytes.len() && Instant::now() < deadline {
@@ -407,6 +489,82 @@ pub fn handle(
         }
     }
     Ok(action)
+}
+
+#[cfg(target_os = "macos")]
+pub fn handle_mach(
+    paths: &Paths,
+    server: &crate::mach_control::MachServer,
+    active: bool,
+    reload: impl FnMut() -> Result<()>,
+) -> Result<Action> {
+    let owner = match crate::service::owner(paths) {
+        Ok(uid) => uid,
+        Err(_) => {
+            // Drain pending messages without replying so unowned state cannot
+            // back up the queue.
+            for _ in 0..crate::mach_control::MAX_DRAIN_PER_TICK {
+                if matches!(server.poll_once(), crate::mach_control::PollOutcome::Empty) {
+                    break;
+                }
+            }
+            return Ok(Action::None);
+        }
+    };
+    handle_mach_with_policy(
+        paths,
+        server,
+        owner,
+        crate::service::APP_REQUIREMENT,
+        crate::service::is_system(paths),
+        active,
+        reload,
+        &|form| {
+            crate::authorization::verify_external_form(
+                form,
+                crate::authorization::RIGHT_CONFIGURE,
+            )
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn handle_mach_with_policy(
+    paths: &Paths,
+    server: &crate::mach_control::MachServer,
+    owner: u32,
+    requirement: &str,
+    system_mode: bool,
+    active: bool,
+    mut reload: impl FnMut() -> Result<()>,
+    verify_auth: &dyn Fn(&[u8; 32]) -> Result<()>,
+) -> Result<Action> {
+    for _ in 0..crate::mach_control::MAX_DRAIN_PER_TICK {
+        let request = match server.poll_once() {
+            crate::mach_control::PollOutcome::Empty => break,
+            crate::mach_control::PollOutcome::Discarded => continue,
+            crate::mach_control::PollOutcome::Request(request) => request,
+        };
+        let Some(peer_pid) = verify_audit_token(request.audit_token(), owner, requirement) else {
+            // Drop unauthenticated request without replying; Drop releases the
+            // caller's send-once port.
+            continue;
+        };
+        let (action, bytes) = dispatch_request(
+            paths,
+            request.payload(),
+            Some(peer_pid),
+            system_mode,
+            active,
+            &mut reload,
+            verify_auth,
+        )?;
+        let _ = request.reply(&bytes);
+        if action != Action::None {
+            return Ok(action);
+        }
+    }
+    Ok(Action::None)
 }
 
 #[cfg(test)]
@@ -538,6 +696,201 @@ mod tests {
         assert_eq!(error, "Le service DNS est occupé ou ne répond pas encore. Nouvelle vérification automatique…");
         assert_eq!(client(&paths, &Request::Inspect).unwrap()["ok"], true);
         server.join().unwrap();
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn system_mode_refuses_all_unix_requests_without_reply_or_side_effects() {
+        let (paths, _) = diagnostic_fixture("sys-unix-refuse");
+        let before = std::fs::read(paths.state.join("preferences.json")).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(br#"{"op":"stop"}"#).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let action = handle_unix_with_mode(&paths, server, true, true, || {
+            panic!("system UNIX request must never trigger reload")
+        })
+        .unwrap();
+        assert!(action == Action::None);
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert!(reply.is_empty(), "system UNIX socket must not send any reply");
+        assert_eq!(std::fs::read(paths.state.join("preferences.json")).unwrap(), before);
+        std::fs::remove_dir_all(paths.state).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mach_system_mode_enforces_authorization_on_sensitive_changes_only() {
+        use crate::mach_control::test_helpers::TestMachServer;
+
+        let state = std::env::temp_dir().join(format!("kd-mach-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(&state).unwrap();
+        let paths = Paths {
+            project: state.clone(),
+            state: state.clone(),
+        };
+        let initial = preferences::Preferences::default();
+        preferences::save(&paths, initial.clone()).unwrap();
+
+        let owner = unsafe { libc::getuid() };
+        let srv = TestMachServer::new();
+        let expected_token = [0xab_u8; 32];
+        let expected_hex = "ab".repeat(32);
+
+        // 1. Routine change (adding a private zone) succeeds without authorization.
+        let mut routine = initial.clone();
+        routine.zones.push(preferences::Zone {
+            suffix: "lab".into(),
+            records: vec![],
+        });
+        let req_bytes = serde_json::to_vec(&Request::Configure {
+            preferences: routine.clone(),
+            authorization: None,
+        })
+        .unwrap();
+        let reply_port = srv.send_request(&req_bytes);
+        handle_mach_with_policy(
+            &paths,
+            &srv.server,
+            owner,
+            "always",
+            true,
+            false,
+            || Ok(()),
+            &|_| panic!("routine change must not invoke authorization verifier"),
+        )
+        .unwrap();
+        let (reply, _) = TestMachServer::receive_reply(reply_port, 2000).expect("reply");
+        let parsed: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert!(parsed.get("error").is_none(), "unexpected error: {parsed}");
+        assert_eq!(preferences::load(&paths).unwrap().zones.len(), 1);
+
+        // 2. Sensitive change (share_lan = true) without authorization is rejected.
+        let mut sensitive = routine.clone();
+        sensitive.share_lan = true;
+        let req_missing = serde_json::to_vec(&Request::Configure {
+            preferences: sensitive.clone(),
+            authorization: None,
+        })
+        .unwrap();
+        let reply_port = srv.send_request(&req_missing);
+        handle_mach_with_policy(
+            &paths,
+            &srv.server,
+            owner,
+            "always",
+            true,
+            false,
+            || Ok(()),
+            &|_| Ok(()),
+        )
+        .unwrap();
+        let (reply, _) = TestMachServer::receive_reply(reply_port, 2000).expect("reply");
+        let parsed: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(parsed["error"], crate::authorization::ERROR_REQUIRED);
+        assert!(!preferences::load(&paths).unwrap().share_lan);
+
+        // 3. Sensitive change with rejected authorization is rejected.
+        let req_bad = serde_json::to_vec(&Request::Configure {
+            preferences: sensitive.clone(),
+            authorization: Some("00".repeat(32)),
+        })
+        .unwrap();
+        let reply_port = srv.send_request(&req_bad);
+        handle_mach_with_policy(
+            &paths,
+            &srv.server,
+            owner,
+            "always",
+            true,
+            false,
+            || Ok(()),
+            &|form| {
+                if *form == expected_token {
+                    Ok(())
+                } else {
+                    Err(crate::authorization::ERROR_REQUIRED.into())
+                }
+            },
+        )
+        .unwrap();
+        let (reply, _) = TestMachServer::receive_reply(reply_port, 2000).expect("reply");
+        let parsed: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(parsed["error"], crate::authorization::ERROR_REQUIRED);
+        assert!(!preferences::load(&paths).unwrap().share_lan);
+
+        // 4. Sensitive change with valid authorization succeeds.
+        let req_ok = serde_json::to_vec(&Request::Configure {
+            preferences: sensitive.clone(),
+            authorization: Some(expected_hex),
+        })
+        .unwrap();
+        let reply_port = srv.send_request(&req_ok);
+        handle_mach_with_policy(
+            &paths,
+            &srv.server,
+            owner,
+            "always",
+            true,
+            false,
+            || Ok(()),
+            &|form| {
+                if *form == expected_token {
+                    Ok(())
+                } else {
+                    Err(crate::authorization::ERROR_REQUIRED.into())
+                }
+            },
+        )
+        .unwrap();
+        let (reply, _) = TestMachServer::receive_reply(reply_port, 2000).expect("reply");
+        let parsed: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert!(parsed.get("error").is_none(), "unexpected error: {parsed}");
+        assert!(preferences::load(&paths).unwrap().share_lan);
+
+        // 5. Wrong owner UID gets silently dropped without reply.
+        let reply_port = srv.send_request(br#"{"op":"inspect"}"#);
+        handle_mach_with_policy(
+            &paths,
+            &srv.server,
+            owner + 1,
+            "always",
+            true,
+            false,
+            || Ok(()),
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert!(TestMachServer::receive_reply(reply_port, 50).is_none());
+
+        // 6. Burst of malformed/oversized messages ahead of a valid request is
+        // drained within a single tick instead of starving the legitimate app.
+        let oversized = vec![b'x'; crate::mach_control::MAX_REQUEST_BYTES + 1024];
+        let mut junk_replies = Vec::new();
+        for _ in 0..16 {
+            junk_replies.push(srv.send_request(&oversized));
+        }
+        let good_reply = srv.send_request(br#"{"op":"inspect"}"#);
+        handle_mach_with_policy(
+            &paths,
+            &srv.server,
+            owner,
+            "always",
+            true,
+            false,
+            || Ok(()),
+            &|_| Ok(()),
+        )
+        .unwrap();
+        let (reply, _) = TestMachServer::receive_reply(good_reply, 2000)
+            .expect("valid request behind malformed burst must be served in the same tick");
+        let parsed: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert!(parsed.get("error").is_none());
+        for port in junk_replies {
+            assert!(TestMachServer::receive_reply(port, 10).is_none());
+        }
+
         std::fs::remove_dir_all(state).unwrap();
     }
 }
