@@ -1,0 +1,26 @@
+[
+  {
+    "version": "1.26.2",
+    "filename": "worker-rpz-client-info-all-types.patch",
+    "patch_sha256": "d2d792d7ab044313a09509c189fc1095f02de38e0d8797b30f8de262a4512c47",
+    "target": "daemon/worker.c",
+    "before_sha256": "dfae24317133d5c4544cf24842fd634135596ddfbcb9d32eabf2939235ca3a30",
+    "after_sha256": "526b39b45689d7313a5c182e010981f5577cc16e4c428ff27ad99647d0f4e5d6"
+  },
+  {
+    "version": "1.26.2",
+    "filename": "outnet-kdr2-transport-c.patch",
+    "patch_sha256": "3acd973205e3cd82beb5a622dc0cee3e7ade0e7aeff4e7b5c6ce9df37cd2735c",
+    "target": "services/outside_network.c",
+    "before_sha256": "ac4be2215882c6b2169ea7bdf4b6bca0c060ca6e9d26d2511eb3777a7da98cc6",
+    "after_sha256": "b12e5cfa83d2256c2c5f73b448352ed97216f61d2feb81246b9f76ef017c46a2"
+  },
+  {
+    "version": "1.26.2",
+    "filename": "outnet-kdr2-transport-h.patch",
+    "patch_sha256": "073991a5d84e3ec91211b4d1a056e5393a7fa555b49fb0b18cfcd3aa6963a01f",
+    "target": "services/outside_network.h",
+    "before_sha256": "998398413aac7ba7c73d004b911243ce431da479d7f069e5810f327ee9ace0a0",
+    "after_sha256": "122482b5eb26e1adf24ff5cde652b477f1d38c7ae92936fc0be3eba7a8265752"
+  }
+]

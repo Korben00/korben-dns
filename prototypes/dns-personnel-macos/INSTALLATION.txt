@@ -1,0 +1,107 @@
+KORBEN DNS 0.8.19 — Apple Silicon / macOS 26.0+
+
+Code propre : PolyForm Noncommercial 1.0.0, usage non commercial.
+Unbound et les autres composants gardent leurs licences ; voir les notices de l’app.
+
+INSTALLER OU METTRE À JOUR
+Ouvrez le DMG, glissez KORBEN DNS.app dans Applications et ouvrez cette copie.
+Dans le menu, cliquez sur Activer ou Mettre à jour le service. La mise à jour du
+service est nécessaire : remplacer uniquement l’interface ne suffit pas.
+Le moteur est mis à jour ; les préférences et le certificat DoH valide sont conservés.
+Le paquet officiel est signé avec un certificat Developer ID. La notarisation
+Apple est contrôlée séparément avant publication.
+
+À L’ARRÊT : RETOUR AUX DNS DU RÉSEAU
+Désactiver arrête Unbound et rend au Mac les DNS enregistrés à l’activation.
+Quitter fait de même puis arrête aussi sa garde et le contrôleur. Une fermeture
+forcée est détectée et rend aussi ces DNS. Si macOS arrête le service sans l’app,
+127.0.0.1 et ::1 restent jusqu’à la prochaine ouverture de l’app. Retirer le
+service conserve localhost : changer alors les DNS dans Réglages Système → Réseau
+→ votre connexion → Détails → DNS.
+Fermer la fenêtre des réglages laisse l’app dans la barre de menus.
+
+RÉSEAU QUI IMPOSE SON DNS
+Certains réseaux répondent eux-mêmes à toute requête DNS et refusent la
+résolution directe. Quand l’app le mesure, elle rend au Mac le DNS du réseau et
+affiche « DNS de l’opérateur utilisé » ; le filtrage et la validation DNSSEC
+locale sont alors suspendus. Le moteur continue de mesurer et reprend le DNS du
+Mac dès qu’une résolution directe validée réussit.
+
+La récursion directe exige un chemin utilisable vers les autorités DNS. Le
+secours intégré joint un résolveur choisi en DNS over TLS (port 853) ; il ne
+chiffre pas lui-même tous les échanges directs avec les autorités.
+
+Cette option est désactivée par défaut. Réglages → Général → « Quand l’opérateur
+impose son DNS », sélecteur « Sur ces réseaux » : « DNS de l’opérateur (par
+défaut) », « DNS tiers chiffré » (Quad9 · Suisse, DNS4EU · UE, Cloudflare ·
+États-Unis ou Google · États-Unis, tous sans filtrage) ou « Serveur personnel… »
+(un nom TLS, une à quatre adresses IP et un certificat d’une autorité publique,
+par exemple Let’s Encrypt ; les certificats
+ajoutés au trousseau ne sont pas reconnus). Google transmet une partie de
+l’adresse IP aux serveurs DNS des sites visités (EDNS Client Subnet) ; l’app
+l’indique.
+
+Si seuls certains sites ne se résolvent plus, les contrôles généraux peuvent
+continuer de réussir : le secours automatique attend alors. Dans Réglages →
+Général → DNS de secours, choisissez votre fournisseur puis activez « Utiliser
+ce DNS dès maintenant ». Les noms publics sont envoyés au serveur choisi,
+avec TLS et la validation DNSSEC locale ; les noms privés et filtres restent
+sur le Mac. Désactivez cette option pour revenir au mode automatique.
+Un serveur qui ne répond pas est réessayé avec une temporisation ; l’interface
+indique le chemin réellement utilisé. Ce choix ne contourne pas une erreur
+DNSSEC ou un blocage défini dans vos filtres.
+
+Avant de réinstaller une version plus ancienne, repassez ce sélecteur sur « DNS
+de l’opérateur » : les versions plus anciennes ne lisent pas ce réglage.
+
+Le secours n’intervient que si le blocage est mesuré. Le Mac garde alors
+KORBEN DNS : filtrage, noms privés et validation DNSSEC restent sur le Mac, et
+le résolveur choisi voit les requêtes à la place de l’opérateur. Le menu dit
+toujours qui résout : « Résolution souveraine », « Résolution déléguée à
+<fournisseur> » ou « Résolution par votre opérateur », avec une icône de barre
+des menus propre à chaque cas. En mode opérateur sans secours, il propose
+« Choisir un DNS tiers chiffré… ». Le moteur revérifie la résolution directe
+toutes les dix minutes et à chaque changement de réseau. Port 853 bloqué ou
+résolveur en panne : retour au DNS de l’opérateur. Quitter le mode chiffré vide
+le cache, pour qu’aucune réponse fournie par le tiers ne soit servie comme
+souveraine.
+
+Le retour au DNS direct exige deux résolutions publiques fraîches validées par
+DNSSEC. Un bref essai peut prendre quelques secondes ; s’il échoue ou si la
+configuration change, le secours est rétabli sans annoncer de résolution souveraine.
+
+DÉMARRAGE
+Dans Réglages → Général → Démarrage, deux options indépendantes :
+- Ouvrir à la connexion : ouvre l’app dans la barre de menus après connexion.
+- Activer le DNS à l’ouverture : active le moteur à la prochaine ouverture,
+  automatique ou manuelle. Désactivé, l’app s’ouvre en pause et rend les DNS du
+  réseau. Ce choix ne change pas l’état du moteur en cours.
+Si macOS demande une autorisation d’élément d’ouverture, utilisez le bouton proposé.
+Aucun moteur ne fonctionne sans l’app ; l’ouverture automatique reste facultative.
+
+DNS LOCAL
+Tester la connexion vérifie le moteur et le chemin DNS utilisé par le système.
+Si un autre DNS est annoncé, l’app affiche son adresse. « Utiliser KORBEN DNS
+pour ce Mac » réapplique localhost sans redémarrer le moteur. Un DNS imposé par
+un VPN doit être réglé dans ce VPN. Une réactivation reprend aussi les DNS du
+réseau ; une simple reprise automatique respecte les changements manuels.
+Les DNS du Mac ne passent sur KORBEN DNS qu’après la première réponse du moteur.
+Le DNS du système utilise 127.0.0.1 et ::1. Aucun certificat ni réglage de
+navigateur n’est nécessaire. Si un navigateur impose son propre fournisseur DNS,
+choisissez le DNS du système pour utiliser KORBEN DNS. L’interface DoH est retirée.
+La récursion vers les autorités n’est pas universellement chiffrée. Par défaut,
+aucun résolveur récursif tiers n’est configuré.
+
+Les domaines privés, le partage LAN limité aux sous-réseaux privés, les filtres
+DNS AdGuard et leurs exceptions prioritaires restent disponibles. L’activité
+facultative reste cinq minutes en mémoire. L’app est en français si la première
+langue du système est française, en anglais sinon.
+
+L’audit 0.5.1 est conservé. Les filtres et les changements 0.6.x/0.8.2 demandent
+leur propre revue de sécurité. Voir VALIDATION.md pour les environnements testés.
+
+BLOCAGES PERSONNELS
+Réglages → Filtres → Mes blocages : exemple.org bloque ce nom uniquement ;
+*.exemple.org bloque ses sous-domaines ; ||exemple.org^ bloque les deux.
+Aucune liste nécessaire. Toujours autoriser reste prioritaire. Les autres
+jokers, regex et modificateurs ne sont pas pris en charge.

@@ -1,0 +1,157 @@
+import {activeRelay} from './relay.js';
+import {canonicalIP} from './domain.js';
+
+export const homeStrings = {
+ localEngine:['Local resolver','Moteur local'],systemDNS:['System DNS','DNS système'],
+ otherDNS:['Other DNS','Autre DNS'],noDNS:['No DNS announced','Aucun DNS annoncé'],
+ unverified:['Unverified','Non vérifié'],uncertain:['Status unconfirmed','État à confirmer'],
+ staleHint:['Could not verify the latest service information. Retrying automatically.','Les dernières informations du service n’ont pas pu être vérifiées. Nouvelle tentative automatique.'],
+ limited:['Limited check','Contrôle limité'],limitedHint:['Your rules restrict the test domains. The resolver still honors your rules.','Vos règles limitent les domaines de contrôle. Elles restent respectées.'],
+ stoppingHint:['Waiting for confirmation that the resolver has stopped.','En attente de la confirmation de l’arrêt du moteur.'],
+ setupHint:['Enable DNS to install your local resolver.','Activez le DNS pour installer votre résolveur local.'],
+ pausedNetwork:['Local DNS is paused.','Le DNS local est en pause.'],
+ idleFilters:['Off','Désactivés'],pausedFilters:['Paused','En pause'],updatingFilters:['Updating…','Actualisation…'],
+ checkLists:['Check lists','Listes à vérifier'],oneRule:['1 rule','1 règle'],rulesCount:['rules','règles'],
+ checkingConnection:['Testing korben.info and the system DNS…','Test de korben.info et du DNS système…'],
+ testTimeout:['Test timed out. Try again.','Le test a dépassé le délai prévu. Réessayez.'],
+ resolved:['Address received','Adresse reçue'],noAnswer:['No confirmed response','Réponse non confirmée'],
+ noAddress:['No IPv4 address returned','Aucune adresse IPv4 reçue'],
+ routeOK:['System test name resolved by KORBEN DNS.','Nom de contrôle système résolu par KORBEN DNS.'],
+ routeFailed:['System test name not confirmed. Check your DNS or VPN.','Nom de contrôle système non confirmé. Vérifiez le DNS ou le VPN.'],
+ routeUnknown:['System DNS test inconclusive.','Test du DNS système non concluant.'],
+ staleTest:['DNS changed. Run the test again.','Le chemin DNS a changé. Relancez le test.'],
+ freshSettings:['Settings not verified. Wait for the next service check.','Réglages non vérifiés. Attendez la prochaine lecture du service.'],
+ quitChoice:['Which DNS should stay configured?','Quels DNS garder après l’arrêt ?'],
+ keepDNS:['Quit without changing DNS','Quitter sans modifier les DNS'],
+ keepHint:['If DNS points to localhost, lookups may stop until you turn KORBEN DNS back on.','Si le DNS pointe sur localhost, les sites risquent de ne plus répondre tant que KORBEN DNS reste arrêté.'],
+ restoreQuit:['Restore network DNS and quit','Rétablir les DNS du réseau et quitter'],
+ restoreHint:['Restoring the previous DNS stops the resolver and its protections. The network will handle your DNS requests. Administrator approval is required.','La restauration arrête le moteur et ses protections. Le réseau reprend vos requêtes DNS. Une autorisation administrateur est nécessaire.'],
+ restoring:['Restoring and checking DNS settings…','Restauration et vérification des DNS…'],
+ restoredDNS:['Network DNS settings confirmed.','Réglages DNS du réseau confirmés.'],
+ quitOptions:['When quitting, choose whether to restore the previous DNS settings.','En quittant, vous pouvez rétablir les DNS précédents.'],
+ inspecting:['Checking network interfaces…','Vérification des interfaces réseau…'],
+};
+
+export const canRestore = snapshot => snapshot.installed===true&&snapshot.owner_matches===true;
+
+function engineStarted(status) {
+ return status?.running===true&&['recursive_local_root','recursive_remote_root'].includes(status.phase);
+}
+
+export function powerConfirmed(snapshot,enabled) {
+ const {status}=snapshot;
+ if(!snapshot.installed||!status||snapshot.preferences?.enabled!==enabled)return false;
+ return enabled?engineStarted(status):status.running===false&&status.phase==='paused';
+}
+
+export function testContext(snapshot) {
+ const {status,preferences,network,filtering}=snapshot;
+ if(!powerConfirmed(snapshot,true))return null;
+ return JSON.stringify([status.controller_pid,status.engine_generation,status.resolution_mode,status.fallback_label,
+  network?.route,preferences.manage_system_dns,preferences.relay,preferences.zones,preferences.filtering,
+  filtering?.rules,filtering?.sources]);
+}
+
+export function connectionReport(reply,translate,language) {
+ const local=reply?.local,system=reply?.system_uses_app;
+ const valid=local?.rcode===0&&local.result==='NOERROR'&&Array.isArray(local.addresses)&&
+  local.addresses.some(address=>typeof address==='string'&&!address.includes(':')&&canonicalIP(address));
+ const failure={2:'SERVFAIL',3:'NXDOMAIN',5:'REFUSED'}[local?.rcode];
+ const answer=valid?translate('resolved'):failure??translate(local?.rcode===0?'noAddress':'noAnswer');
+ const timing=Number.isFinite(local?.duration_ms)&&local.duration_ms>=0?
+  ` · ${local.duration_ms.toLocaleString(language,{maximumFractionDigits:1})} ms`:'';
+ const route=translate(system===true?'routeOK':system===false?'routeFailed':'routeUnknown');
+ return {ok:valid&&system===true,text:`korben.info · ${answer}${timing}\n${route}`};
+}
+
+function resolverState(snapshot,pending,pollError,translate) {
+ const {status,installed,preferences,network}=snapshot;
+ const active=status?.running===true,health=status?.health,relay=activeRelay(status,translate);
+ const message=(title,hint,tone='warning')=>({title:translate(title),hint:translate(hint),tone});
+ if(pending)return pending.enabled?message('starting','pending','working'):message('stopping','stoppingHint','working');
+ if(pollError)return message('uncertain','staleHint');
+ if(!installed)return message('off','setupHint','quiet');
+ if(status?.phase==='starting')return message('starting','pending','working');
+ if(status?.clock_wrong&&preferences?.enabled)return message('clockWrong','clockHint','failure');
+ if(!status||['unavailable','error'].includes(status.phase))return !active&&network?.route?.local_default?
+  message('deadLocal','deadLocalHint','failure'):message('unavailable','recover','failure');
+ if(powerConfirmed(snapshot,false))return message('off',network?.route?.local_default?'paused':'pausedNetwork','quiet');
+ if(!powerConfirmed(snapshot,true))return message('uncertain','checkingHint');
+ if(health?.state==='offline')return message('offline','offlineHint');
+ if(['degraded','recovering'].includes(health?.state)){
+  const reason=health.network_failure??health.upstream_attempt_reason;
+  if(!relay&&!preferences.relay){
+   if(reason==='AUTHORITATIVE_DNS_REFUSED')return message('authorityRefused','authorityRefusedHint','failure');
+   if(reason==='AUTHORITATIVE_DNS_UNREACHABLE')return message('authorityUnreachable','authorityUnreachableHint','failure');
+  }
+  return message('degraded','degradedHint','failure');
+ }
+ if(!health?.state||health.state==='checking')return message('checking',relay?'checkingHint':'checkingPublicHint','working');
+ if(health.state==='policy_limited')return message('limited','limitedHint');
+ const age=Date.now()/1000-health.checked_at;
+ if(!Number.isFinite(health.checked_at)||age<0||age>150)return message('uncertain','checkingHint');
+ if(health.state==='partial')return message('partial','partialHint');
+ if(health.state!=='healthy')return message('uncertain','checkingHint');
+ if(relay)return {title:relay,hint:translate('relayActiveHint'),tone:'ready'};
+ return message('on','ready','ready');
+}
+
+function systemSummary(snapshot,translate) {
+ const route=snapshot.network?.route;
+ if(typeof route?.local_default!=='boolean')return translate('unverified');
+ if(route.tailscale_override)return 'Tailscale';
+ if(route.local_default)return engineStarted(snapshot.status)?'KORBEN DNS':'localhost';
+ return translate(route.default_servers?.length?'otherDNS':'noDNS');
+}
+
+function filterSummary(snapshot,translate,language) {
+ const {preferences,filtering,status}=snapshot;
+ if(!snapshot.installed||!preferences?.filtering||status?.phase==='unavailable')return translate('unverified');
+ if(!preferences.filtering.enabled)return translate('idleFilters');
+ if(!status?.running)return translate('pausedFilters');
+ if(filtering?.updating)return translate('updatingFilters');
+ if(filtering?.sources?.some(source=>source.error))return translate('checkLists');
+ if(!Number.isSafeInteger(filtering?.rules))return translate('unverified');
+ return filtering.rules===1?translate('oneRule'):`${filtering.rules.toLocaleString(language)} ${translate('rulesCount')}`;
+}
+
+export function renderHome({snapshot,pending,busy,editable,pollError,error,testResult,lang,t,esc,toggle}) {
+ const {status,preferences}=snapshot;
+ const active=status?.running===true,waiting=!!pending||(!pollError&&status?.phase==='starting');
+ const state=resolverState(snapshot,pending,pollError,t);
+ const uncertain=waiting||!!pollError;
+ const locked=busy||uncertain||snapshot.installed&&snapshot.owner_matches===false;
+ const sharing=preferences?.share_lan===true;
+ const recovery=canRestore(snapshot)&&!waiting&&!active&&snapshot.network?.route?.local_default!==false;
+ const lan=active&&sharing&&!uncertain&&!status.sharing_error?(snapshot.lan??[]).map(item=>item.address).join(' · '):'';
+ const icon=path=>`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${path}</svg>`;
+ const shortcut=(page,label,value,path)=>`<button class="row shortcut" data-page="${page}">${icon(path)}<span>${esc(t(label))}</span><strong>${esc(value)}</strong>${icon('<path d="m9 6 6 6-6 6"/>')}</button>`;
+ const result=error||pollError||testResult?.text;
+ return `<main class="home">
+  <header><img class="mascot" src="mascot.svg" alt=""><div><h1>KORBEN DNS</h1><p>${esc(t('title'))}</p></div>
+   <button class="icon" data-page="general" aria-label="${esc(t('settings'))}">${icon('<path d="M4 6h5m5 0h6M4 12h10m5 0h1M4 18h1m5 0h10"/><circle cx="11.5" cy="6" r="2.5"/><circle cx="16.5" cy="12" r="2.5"/><circle cx="7.5" cy="18" r="2.5"/>')}</button>
+  </header>
+  <section class="overview ${state.tone}" aria-label="${esc(t('localEngine'))}">
+   <div class="engine"><div><p class="engine-label">${esc(t('localEngine'))}</p><h2 role="status">${esc(state.title)}</h2></div>
+    <button id="power" class="power ${waiting?'pending':active&&!pollError?'on':''}" role="switch" aria-checked="${active&&!pollError}" aria-busy="${waiting}" aria-label="${esc(t(pollError?'uncertain':active?'disable':'enable'))}" ${locked?'disabled':''}>
+     <span class="knob">${waiting?'<span class="spinner"></span>':icon('<path d="M18.36 5.64a9 9 0 1 1-12.72 0M12 3v9"/>')}</span>
+    </button>
+   </div><p class="explanation">${esc(state.hint)}</p>
+   ${!pending&&!pollError&&preferences?.enabled&&(status?.clock_wrong||waiting)?`<button id="power-off" class="danger" ${busy?'disabled':''}>${esc(t('disable'))}</button>`:''}
+   ${state.tone==='failure'?`<button class="help-link" data-page="help">${esc(t('help'))} →</button>`:''}
+  </section>
+  <section class="card">
+   ${shortcut('general','systemDNS',uncertain?t('unverified'):systemSummary(snapshot,t),'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>')}
+   ${shortcut('filters','filters',uncertain?t('unverified'):filterSummary(snapshot,t,lang),'<path d="M3 5h18M6 12h12m-9 7h6"/>')}
+   <div class="row"><div class="details"><span class="caption">${esc(t('local'))}</span><code>127.0.0.1 · ::1</code></div>
+    <button class="icon" id="copy-local" aria-label="${esc(t('copy'))} 127.0.0.1">${icon('<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>')}</button>
+   </div>
+   <div class="row"><span>${esc(t('share'))}</span>${toggle('share',sharing,t('share'),uncertain||!editable)}</div>
+   ${active&&sharing&&!uncertain?`<div class="row"><div class="details"><span class="caption">${esc(t(status.sharing_error?'sharingError':lan?'lanSetup':snapshot.network?.pending?'inspecting':snapshot.network?.error?'unverified':'noLan'))}</span>${lan?`<code>${esc(lan)}</code>`:''}</div></div>`:''}
+  </section>
+  <p class="result ${error||pollError||testResult?.ok===false?'bad':testResult?.ok&&state.tone==='ready'?'good':''}" role="status">${esc(result)}</p>
+  <footer><button id="test" class="primary" ${!powerConfirmed(snapshot,true)||locked||testResult?.pending?'disabled':''}>${esc(t('test'))}</button>
+   <button id="quit" class="subtle" ${busy||pending?'disabled':''}>${esc(t('quit'))}</button></footer>
+  ${recovery?`<button id="restore" class="subtle" ${busy?'disabled':''}>${esc(t('restoreNetwork'))}</button>`:canRestore(snapshot)?`<p class="caption">${esc(t('quitOptions'))}</p>`:''}
+ </main>`;
+}

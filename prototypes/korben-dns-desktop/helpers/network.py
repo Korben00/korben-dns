@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Fixed Linux network helper. Invoked with argument arrays, never a shell."""
+import argparse
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+LOCAL = ["127.0.0.1", "::1"]
+# Runs as root: tools come from the system directories, whatever PATH the
+# caller (service manager or pkexec) passed down.
+ENV = {**os.environ, "LC_ALL": "C", "LANG": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
+RESOLV = Path("/etc/resolv.conf")
+RESOLVED_PIN = Path("/etc/systemd/resolved.conf.d/90-korben-dns.conf")
+RESOLVED_POLICY = "# KORBEN DNS: keep local DNS even while the app is stopped\n[Resolve]\nDNS=127.0.0.1 ::1\nFallbackDNS=\nDomains=~.\n"
+
+def pin_resolved():
+    # resolvectl link settings are transient. This owned drop-in also keeps
+    # public lookups local after a reboot without running a DNS daemon at boot.
+    if RESOLVED_PIN.exists():
+        if RESOLVED_PIN.read_text() != RESOLVED_POLICY:
+            return  # A deliberate administrator edit is not overwritten.
+        return
+    RESOLVED_PIN.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', dir=RESOLVED_PIN.parent, delete=False) as file:
+        file.write(RESOLVED_POLICY)
+        temporary = Path(file.name)
+    temporary.chmod(0o644)
+    temporary.replace(RESOLVED_PIN)
+
+def run(*args, input=None, check=True):
+    result = subprocess.run(args, input=input, text=True, capture_output=True, timeout=8, env=ENV)
+    if check and result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or f"{args[0]} failed")
+    return result.stdout.strip()
+
+def links():
+    result = []
+    for link in json.loads(run("/usr/sbin/ip" if Path("/usr/sbin/ip").exists() else "/usr/bin/ip", "-j", "address", "show")):
+        name = link["ifname"]
+        # A hardware/virtio device, never loopback, a tunnel, bridge or VPN.
+        if not Path("/sys/class/net", name, "device").exists() or "UP" not in link.get("flags", []):
+            continue
+        result.append(link)
+    return result
+
+def link_values(command):
+    result = {}
+    for line in run("resolvectl", command).splitlines():
+        match = re.match(r"Link \d+ \(([^)]+)\):\s*(.*)", line)
+        if match: result[match[1]] = match[2].split()
+        elif line.startswith("Global:"): result["global"] = line.split(":", 1)[1].split()
+    return result
+
+def servers():
+    if shutil.which("resolvectl") and run("systemctl", "is-active", "systemd-resolved", check=False) == "active":
+        dns, domains, defaults = (link_values(k) for k in ("dns", "domain", "default-route"))
+        chosen = [key for key in dns if "~." in domains.get(key, [])]
+        if not chosen: chosen = [key for key in dns if key == "global" or "yes" in defaults.get(key, [])]
+        return list(dict.fromkeys(value for key in chosen for value in dns[key]))
+    values = []
+    for line in RESOLV.read_text().splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] == "nameserver": values.append(fields[1])
+    return list(dict.fromkeys(values))
+
+def inspect():
+    lan = []
+    for link in links():
+        for addr in link.get("addr_info", []):
+            if addr.get("family") != "inet": continue
+            ip = ipaddress.ip_interface(f"{addr['local']}/{addr['prefixlen']}")
+            private = [ipaddress.ip_network(v) for v in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+            if not any(ip.network.subnet_of(block) for block in private): continue
+            lan.append({"interface": link["ifname"], "address": str(ip.ip), "prefix": ip.network.prefixlen})
+    dns = servers()
+    return {"lan": lan[:8], "route": {"local_default": bool(dns) and all(v in LOCAL for v in dns),
+             "tailscale_override": any(v in ["100.100.100.100", "fd7a:115c:a1e0::53"] for v in dns), "default_servers": dns}}
+
+def save(path, data):
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix="network-")
+    try:
+        with os.fdopen(fd, "w") as file: json.dump(data, file); file.flush(); os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if Path(temporary).exists(): os.unlink(temporary)
+
+def nm_get(uuid, key): return run("nmcli", "--escape", "no", "--get-values", key, "connection", "show", uuid)
+
+def routing_domains(record):
+    # "~." routes every name to this link; DHCP search domains stay usable.
+    return [d for d in record["domains"] if d != "~."] + ["~."]
+
+def apply_resolved(name, record):
+    run("resolvectl", "dns", name, *LOCAL)
+    run("resolvectl", "domain", name, *routing_domains(record))
+    run("resolvectl", "default-route", name, "yes")
+
+def activate(state):
+    """Points the system at the local resolver.
+
+    The service calls this at start and every ten seconds. A value KORBEN DNS
+    applied and someone changed since (the user, an administrator, a VPN
+    client) is left alone: an automatic pass never overrides a deliberate
+    change. Only explicit restoration removes the snapshot. systemd-resolved runtime
+    settings are the exception: the network manager rewrites them on every
+    lease renewal, so they are re-applied.
+    """
+    snapshot = state / "network.json"
+    before = json.loads(snapshot.read_text()) if snapshot.exists() else None
+    if before:
+        if before["provider"] == "resolved":
+            reapplied = False
+            current, domains, defaults = (link_values(k) for k in ("dns", "domain", "default-route"))
+            pin_resolved()
+            for link in links():
+                name = link["ifname"]
+                record = next((r for r in before["records"] if r["interface"] == name), None)
+                changed = record is None
+                if record is None:
+                    record = {"interface": name, "dns": current.get(name, []), "domains": domains.get(name, []), "default": defaults.get(name, ["no"])[0]}
+                    before["records"].append(record)
+                else:
+                    # Values reset by the network manager become what restore brings back.
+                    if set(current.get(name, [])) != set(LOCAL) and record["dns"] != current.get(name, []):
+                        record["dns"] = current.get(name, []); changed = True
+                    if "~." not in domains.get(name, []) and record["domains"] != domains.get(name, []):
+                        record["domains"] = domains.get(name, []); changed = True
+                    if defaults.get(name) != ["yes"] and record["default"] != defaults.get(name, ["no"])[0]:
+                        record["default"] = defaults.get(name, ["no"])[0]; changed = True
+                if changed: save(snapshot, before)
+                if set(current.get(name, [])) == set(LOCAL) and domains.get(name, []) == routing_domains(record) and defaults.get(name) == ["yes"]: continue
+                apply_resolved(name, record)
+                reapplied = True
+            return {"applied": True, "changed": reapplied}
+        if before["provider"] == "file":
+            return {"applied": RESOLV.read_text() == before["applied"]}
+        if before["provider"] == "resolvconf":
+            run("resolvconf", "-a", "lo.korben-dns", input="nameserver 127.0.0.1\nnameserver ::1\n")
+            return {"applied": True, "changed": True}
+    records = [] if not before else before["records"]
+    nm = shutil.which("nmcli") and run("nmcli", "-t", "-f", "RUNNING", "general", check=False) == "running"
+    if before and not nm:
+        # NetworkManager is restarting. Its profiles keep the values applied,
+        # and only it can restore them: no other provider takes the snapshot.
+        return {"applied": False}
+    if nm:
+        kept = 0
+        changed = False
+        for link in links():
+            name = link["ifname"]
+            uuid = run("nmcli", "-g", "GENERAL.CON-UUID", "device", "show", name)
+            if not re.fullmatch(r"[a-fA-F0-9-]{36}", uuid): continue
+            keys = ["ipv4.dns", "ipv4.ignore-auto-dns"]
+            ipv6 = nm_get(uuid, "ipv6.method") not in ("disabled", "ignore")
+            if ipv6: keys += ["ipv6.dns", "ipv6.ignore-auto-dns"]
+            existing = next((r for r in records if r["id"] == uuid), None)
+            if existing is not None:
+                values = {key: nm_get(uuid, key) for key in existing["applied"]}
+                # Ours and intact, or changed by someone since: nothing to do.
+                if any(value != existing["applied"][key] for key, value in values.items()): kept += 1
+                continue
+            existing = {"id": uuid, "interface": name, "before": {key: nm_get(uuid, key) for key in keys}, "applied": {"ipv4.dns": "127.0.0.1", "ipv4.ignore-auto-dns": "yes"}}
+            if ipv6: existing["applied"].update({"ipv6.dns": "::1", "ipv6.ignore-auto-dns": "yes"})
+            records.append(existing)
+            save(snapshot, {"provider": "nm", "records": records})
+            arguments = [value for pair in existing["applied"].items() for value in pair]
+            run("nmcli", "connection", "modify", uuid, *arguments)
+            run("nmcli", "device", "reapply", name)
+            changed = True
+        if not records: raise RuntimeError("No active physical network connection was found")
+        return {"applied": True, "kept_changes": kept, "changed": changed}
+    elif shutil.which("resolvectl") and run("systemctl", "is-active", "systemd-resolved", check=False) == "active":
+        dns, domains, defaults = (link_values(k) for k in ("dns", "domain", "default-route"))
+        for link in links():
+            name = link["ifname"]
+            records.append({"interface": name, "dns": dns.get(name, []), "domains": domains.get(name, []), "default": defaults.get(name, ["no"])[0]})
+        if not records: raise RuntimeError("No active physical network connection was found")
+        save(snapshot, {"provider": "resolved", "records": records})
+        pin_resolved()
+        for record in records:
+            apply_resolved(record["interface"], record)
+    elif shutil.which("resolvconf"):
+        save(snapshot, {"provider": "resolvconf", "records": []})
+        run("resolvconf", "-a", "lo.korben-dns", input="nameserver 127.0.0.1\nnameserver ::1\n")
+    else:
+        path = RESOLV
+        if path.is_symlink(): raise RuntimeError("The system resolver is managed by an unsupported network service")
+        contents = path.read_text(); applied = "# KORBEN DNS\nnameserver 127.0.0.1\nnameserver ::1\n"
+        save(snapshot, {"provider": "file", "before": contents, "applied": applied})
+        path.write_text(applied)
+    return {"applied": True, "changed": True}
+
+def stop(state):
+    """Close LAN firewall rules while keeping system DNS and its snapshot."""
+    clear_firewall(state)
+    return {"stopped": True, "dns_kept": True}
+
+def restore_nm(snapshot, data):
+    if not shutil.which("nmcli") or run("nmcli", "-t", "-f", "RUNNING", "general", check=False) != "running":
+        raise RuntimeError("NetworkManager is not running: the previous DNS settings cannot be restored yet")
+    profiles = set(run("nmcli", "-g", "UUID", "connection", "show").splitlines())
+    if not profiles and data["records"]:
+        raise RuntimeError("NetworkManager did not return a list of profiles; retry restoration")
+    for record in data["records"]:
+        uuid = record["id"]
+        if uuid not in profiles: continue
+        pending = record.get("restoring", {})
+        current = {key: nm_get(uuid, key) for key in record["applied"]}
+        changes = {}
+        for family in ("ipv4", "ipv6"):
+            dns = family + ".dns"
+            if dns not in current: continue
+            if current[dns] == record["applied"][dns]:
+                for key, value in current.items():
+                    if key.startswith(family + ".") and value == record["applied"][key] and value != record["before"][key]:
+                        changes[key] = record["before"][key]
+            elif current[dns] != record["before"][dns]:
+                pending = {key: value for key, value in pending.items() if not key.startswith(family + ".")}
+        if changes:
+            pending.update(changes)
+            record["restoring"] = pending
+            save(snapshot, data)
+            run("nmcli", "connection", "modify", uuid, *(value for pair in changes.items() for value in pair))
+        if not pending: continue
+        if any(nm_get(uuid, key) != value for key, value in pending.items()):
+            raise RuntimeError("NetworkManager did not confirm the restored DNS settings")
+        for link in links():
+            name = link["ifname"]
+            if run("nmcli", "-g", "GENERAL.CON-UUID", "device", "show", name) == uuid:
+                run("nmcli", "device", "reapply", name)
+        record.pop("restoring", None)
+        save(snapshot, data)
+
+def restore_resolved(data):
+    if not shutil.which("resolvectl") or run("systemctl", "is-active", "systemd-resolved", check=False) != "active":
+        raise RuntimeError("systemd-resolved is unavailable; retry restoration when it is running")
+    active = {link["ifname"] for link in links()}
+    for record in data["records"]:
+        name = record["interface"]
+        if name not in active: continue
+        for key, applied, previous in (
+            ("dns", LOCAL, record["dns"]),
+            ("domain", routing_domains(record), record["domains"]),
+            ("default-route", ["yes"], [record["default"]]),
+        ):
+            current = link_values(key).get(name)
+            if current is None:
+                raise RuntimeError("Cannot confirm the active link's DNS settings")
+            owned = set(current) == set(applied) if key == "dns" else current == applied
+            if not owned or current == previous: continue
+            run("resolvectl", key, name, *(previous or [""]))
+            if link_values(key).get(name) != previous:
+                raise RuntimeError("systemd-resolved did not confirm the restored DNS settings")
+
+def remove_owned_policy():
+    if RESOLVED_PIN.exists() and RESOLVED_PIN.read_text() == RESOLVED_POLICY:
+        loaded = (shutil.which("resolvectl") and
+                  run("systemctl", "is-active", "systemd-resolved", check=False) == "active" and
+                  set(LOCAL).issubset(link_values("dns").get("global", [])))
+        RESOLVED_PIN.unlink()
+        if loaded:
+            try:
+                run("systemctl", "restart", "systemd-resolved")
+                if set(LOCAL).issubset(link_values("dns").get("global", [])):
+                    raise RuntimeError("Local DNS policy is still active; retry restoration")
+            except Exception:
+                pin_resolved()
+                raise
+
+def restore(state):
+    clear_firewall(state)
+    # Explicit administrator recovery only; no automatic stop calls restore.
+    snapshot = state / "network.json"
+    if not snapshot.exists():
+        remove_owned_policy()
+        return {"restored": True}
+    data = json.loads(snapshot.read_text())
+    if data["provider"] == "nm": restore_nm(snapshot, data)
+    elif data["provider"] == "resolved": restore_resolved(data)
+    elif data["provider"] == "resolvconf": run("resolvconf", "-d", "lo.korben-dns")
+    elif data["provider"] == "file":
+        path = RESOLV
+        if not path.is_symlink() and path.read_text() == data["applied"]:
+            path.write_text(data["before"])
+            if path.read_text() != data["before"]: raise RuntimeError("DNS file restoration not confirmed")
+    else: raise RuntimeError("Unknown DNS provider; recovery snapshot retained")
+    remove_owned_policy()
+    snapshot.unlink()
+    return {"restored": True}
+
+def clear_firewall(state):
+    record = state / "firewall.json"
+    if record.exists():
+        for command in json.loads(record.read_text()): run(*command, check=False)
+        record.unlink()
+
+def firewall(state):
+    clear_firewall(state)
+    record = state / "firewall.json"
+    if not json.loads((state / "preferences.json").read_text())["share_lan"]: return {"firewall": True}
+    undo = []
+    for address in inspect()["lan"]:
+        network = str(ipaddress.ip_interface(f"{address['address']}/{address['prefix']}").network)
+        for protocol in ("udp", "tcp"):
+            if shutil.which("firewall-cmd") and run("firewall-cmd", "--state", check=False) == "running":
+                zone = run("firewall-cmd", "--get-zone-of-interface", address["interface"])
+                if not zone: zone = run("firewall-cmd", "--get-default-zone")
+                rule = f'rule family="ipv4" source address="{network}" destination address="{address["address"]}" port port="53" protocol="{protocol}" accept'
+                run("firewall-cmd", "--zone", zone, "--add-rich-rule", rule)
+                undo.append(["firewall-cmd", "--zone", zone, "--remove-rich-rule", rule]); save(record, undo)
+            elif shutil.which("ufw") and "Status: active" in run("ufw", "status", check=False):
+                rule = ["allow", "in", "on", address["interface"], "proto", protocol, "from", network, "to", address["address"], "port", "53", "comment", "KORBEN DNS"]
+                run("ufw", *rule); undo.append(["ufw", "--force", "delete", *rule]); save(record, undo)
+    save(record, undo)
+    return {"firewall": True}
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(); parser.add_argument("action", choices=["inspect", "activate", "restore", "firewall", "stop"]); parser.add_argument("--state", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        if args.action != "inspect" and os.geteuid() != 0: raise RuntimeError("Administrator authorization is required")
+        print(json.dumps(inspect() if args.action == "inspect" else (activate(args.state) if args.action == "activate" else (firewall(args.state) if args.action == "firewall" else (stop(args.state) if args.action == "stop" else restore(args.state))))))
+    except Exception as error:
+        print(str(error), file=__import__("sys").stderr); raise SystemExit(1)

@@ -1,0 +1,15 @@
+{
+  "name": "korben-dns-desktop",
+  "version": "0.8.19",
+  "private": true,
+  "description": "KORBEN DNS Windows/Linux desktop builds",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "build": "tauri build",
+    "dev": "tauri dev"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.4"
+  },
+  "type": "module"
+}

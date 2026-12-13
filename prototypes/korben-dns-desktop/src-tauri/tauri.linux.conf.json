@@ -1,0 +1,44 @@
+{
+  "bundle": {
+    "targets": [
+      "deb",
+      "rpm"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1",
+          "python3",
+          "pkexec",
+          "curl",
+          "ca-certificates",
+          "libnss3-tools"
+        ],
+        "preRemoveScript": "../packaging/linux-prerm.sh",
+        "postInstallScript": "../packaging/linux-postinst.sh",
+        "files": {
+          "/usr/share/polkit-1/actions/info.korben.dns.policy": "../packaging/info.korben.dns.policy"
+        }
+      },
+      "rpm": {
+        "depends": [
+          "webkit2gtk4.1",
+          "gtk3",
+          "libayatana-appindicator-gtk3",
+          "python3",
+          "polkit",
+          "curl",
+          "ca-certificates",
+          "nss-tools"
+        ],
+        "preRemoveScript": "../packaging/linux-prerm.sh",
+        "postInstallScript": "../packaging/linux-postinst.sh",
+        "files": {
+          "/usr/share/polkit-1/actions/info.korben.dns.policy": "../packaging/info.korben.dns.policy"
+        }
+      }
+    }
+  }
+}

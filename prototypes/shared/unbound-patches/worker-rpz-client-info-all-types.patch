@@ -1,0 +1,19 @@
+--- a/daemon/worker.c
++++ b/daemon/worker.c
+@@ -1956,10 +1956,11 @@
+-	/* If we may apply IP-based actions to the answer, build the client
+-	 * information.  As this can be expensive, skip it if there is
+-	 * absolutely no possibility of it. */
+-	if((worker->daemon->use_response_ip || worker->daemon->use_rpz) &&
++	/* RPZ QNAME policies need client tags for every query type, including
++	 * CNAME targets reached by the iterator.  Dependency subqueries still
++	 * have no client information.  IP-only policies need address types. */
++	if(worker->daemon->use_rpz ||
++		(worker->daemon->use_response_ip &&
+ 		(qinfo.qtype == LDNS_RR_TYPE_A ||
+ 		qinfo.qtype == LDNS_RR_TYPE_AAAA ||
+-		qinfo.qtype == LDNS_RR_TYPE_ANY)) {
++		qinfo.qtype == LDNS_RR_TYPE_ANY))) {
+ 		cinfo_tmp.taglist = acladdr->taglist;
+ 		cinfo_tmp.taglen = acladdr->taglen;
+ 		cinfo_tmp.tag_actions = acladdr->tag_actions;

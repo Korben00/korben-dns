@@ -1,0 +1,24 @@
+--- a/services/outside_network.h
++++ b/services/outside_network.h
+@@ -112,6 +112,10 @@
+ 	struct port_comm* unused_fds;
+ 	/** if udp is done */
+ 	int do_udp;
++	/** Nonzero only in encrypted loopback bridge mode. */
++	uint16_t relay_port;
++	uint8_t relay_request_key[32];
++	uint8_t relay_response_key[32];
+ 	/** if udp is delay-closed (delayed answers do not meet closed port)*/
+ 	int delayclose;
+ 	/** timeout for delayclose */
+@@ -448,6 +452,10 @@
+ 	uint8_t* pkt;
+ 	/** length of query packet. */
+ 	size_t pkt_len;
++	/** Optional authenticated KDR2 wire frame, allocated after pkt.
++	 * Keep pkt itself intact for the usual DNS ID and query handling. */
++	uint8_t* relay_frame;
++	size_t relay_frame_len;
+ 	/** callback for the timeout, error or reply to the message,
+ 	 * or NULL if no user is waiting. the entry uses an ID number.
+ 	 * a query that was written is no longer needed, but the ID number

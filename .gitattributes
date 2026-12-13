@@ -1,0 +1,2 @@
+# Unified patch context deliberately contains a leading space before C tabs.
+prototypes/shared/unbound-patches/*.patch -whitespace

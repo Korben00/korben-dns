@@ -1,0 +1,9 @@
+FROM golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0 AS relay-go
+FROM rust:1.89.0-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff
+COPY --from=relay-go /usr/local/go /usr/local/go
+ENV QEMU_CPU=max G_SLICE=always-malloc
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libevent-dev libnghttp2-dev libexpat1-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev curl openssl ca-certificates python3 libnss3-tools pkexec xvfb dbus-x11 rpm gpg flex bison nodejs npm file patchelf && rm -rf /var/lib/apt/lists/*
+# No file comes from the build context: container_linux.py installs the Tauri
+# CLI into /opt/tauri at launch, with npm ci and the mounted package-lock.json.
+ENV PATH="/usr/local/go/bin:/opt/tauri/node_modules/.bin:${PATH}"
+WORKDIR /work/prototypes/korben-dns-desktop

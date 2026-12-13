@@ -1,0 +1,568 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use korben_dns_core::{ipc, os, preferences, runtime, service, trust, Paths};
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter, Manager,
+};
+use tauri_plugin_autostart::ManagerExt;
+static SESSION_OPENED: AtomicBool = AtomicBool::new(false);
+
+fn startup_dns(app: &tauri::AppHandle) -> bool {
+    // User-owned UI preference; privileged services never read this path.
+    let Ok(dir) = app.path().app_config_dir() else {
+        return false;
+    };
+    let file = dir.join("startup-dns.json");
+    if !file.exists() {
+        return true;
+    }
+    korben_dns_core::read_bounded(&file, 1024)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<bool>(&data).ok())
+        .unwrap_or(false)
+}
+#[tauri::command]
+fn set_startup_dns(app: tauri::AppHandle, enabled: bool) -> Result<bool> {
+    let _op = Operation::take()?;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    korben_dns_core::atomic_write(
+        &dir.join("startup-dns.json"),
+        if enabled { b"true" } else { b"false" },
+    )?;
+    Ok(enabled)
+}
+use tauri_plugin_dialog::DialogExt;
+static MUTATING: AtomicBool = AtomicBool::new(false);
+static QUITTING: AtomicBool = AtomicBool::new(false);
+static EXIT_ALLOWED: AtomicBool = AtomicBool::new(false);
+static SERVICE_ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct ClipboardState(std::sync::Mutex<Option<arboard::Clipboard>>);
+type Result<T> = std::result::Result<T, String>;
+struct Operation;
+impl Operation {
+    fn take() -> Result<Self> {
+        if QUITTING.load(Ordering::Acquire) {
+            return Err("Application shutdown in progress".into());
+        }
+        if MUTATING.swap(true, Ordering::AcqRel) {
+            Err("Another action is in progress".into())
+        } else {
+            Ok(Self)
+        }
+    }
+}
+impl Drop for Operation {
+    fn drop(&mut self) {
+        MUTATING.store(false, Ordering::Release);
+    }
+}
+async fn worker<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+}
+fn cache(app: &tauri::AppHandle) -> Result<Paths> {
+    Paths::new(
+        &app.path()
+            .resource_dir()
+            .map_err(|e| e.to_string())?
+            .join("engine"),
+        &app.path().app_cache_dir().map_err(|e| e.to_string())?,
+    )
+}
+fn executable(app: &tauri::AppHandle) -> Result<PathBuf> {
+    let p = cache(app)?;
+    let name = if cfg!(windows) {
+        "bin/dns-personnel.exe"
+    } else {
+        "bin/dns-personnel"
+    };
+    if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some() {
+        // An AppImage lives in a user-writable FUSE mount. Extracting the
+        // payload into the user's cache and asking pkexec to run it would let
+        // any process of the same account swap the binary between the manifest
+        // check and the authorization dialog. Only the packaged installation
+        // (root-owned /usr/lib/KORBEN DNS/engine) is allowed to be elevated.
+        return Err("KORBEN DNS must be installed from its .deb or .rpm package; the AppImage form cannot install the system service.".into());
+    }
+    Ok(p.project.join(name))
+}
+fn install(app: &tauri::AppHandle, repair: bool) -> Result<()> {
+    let exe = executable(app)?;
+    if !exe.is_file() {
+        return Err("The installation is incomplete. Reinstall KORBEN DNS.".into());
+    }
+    let mut args = vec!["install-service".into(), "--owner".into(), os::owner()?];
+    if repair {
+        args.push("--repair".into());
+    }
+    os::elevate(&exe, &args)?;
+    for _ in 0..50 {
+        if service::call(&ipc::Request::Inspect).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Err("The installed service has not answered yet. Open Help to repair it.".into())
+}
+fn snapshot_sync(app: &tauri::AppHandle) -> Value {
+    let _access = SERVICE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !QUITTING.load(Ordering::Acquire) {
+        let mode = (!SESSION_OPENED.load(Ordering::Acquire)).then(|| startup_dns(app));
+        if service::open_ui(std::process::id(), mode).is_ok() {
+            SESSION_OPENED.store(true, Ordering::Release);
+        }
+    }
+    with_app_settings(app, service::ui_info())
+}
+fn with_app_settings(app: &tauri::AppHandle, mut snapshot: Value) -> Value {
+    snapshot["language"] = json!(if os::french(&os::current_language()) {
+        "fr"
+    } else {
+        "en"
+    });
+    snapshot["platform"] = json!(std::env::consts::OS);
+    snapshot["app_version"] = json!(env!("CARGO_PKG_VERSION"));
+    snapshot["autostart"] = json!(app.autolaunch().is_enabled().ok());
+    snapshot["startup_dns"] = json!(startup_dns(app));
+    snapshot
+}
+#[tauri::command]
+async fn snapshot(app: tauri::AppHandle) -> Result<Value> {
+    worker(move || Ok(snapshot_sync(&app))).await
+}
+#[tauri::command]
+async fn power(app: tauri::AppHandle, enabled: bool) -> Result<Value> {
+    worker(move || {
+        let _op = Operation::take()?;
+        SESSION_OPENED.store(true, Ordering::Release);
+        if enabled && service::installation_missing()? {
+            install(&app, false)?;
+        }
+        service::attach_ui(std::process::id())?;
+        let snapshot = service::call(if enabled {
+            &ipc::Request::Start
+        } else {
+            &ipc::Request::Stop
+        })?;
+        Ok(with_app_settings(&app, snapshot))
+    })
+    .await
+}
+#[tauri::command]
+async fn configure(preferences: preferences::Preferences) -> Result<Value> {
+    worker(move || {
+        let _op = Operation::take()?;
+        service::call(&ipc::Request::Configure { preferences })
+    })
+    .await
+}
+#[tauri::command]
+async fn refresh_filters() -> Result<Value> {
+    worker(|| service::call(&ipc::Request::RefreshFilters)).await
+}
+#[tauri::command]
+async fn check_filter(domain: String) -> Result<Value> {
+    worker(move || service::call(&ipc::Request::CheckFilter { domain })).await
+}
+#[tauri::command]
+async fn connection_test() -> Result<Value> {
+    worker(|| Ok(runtime::connection_test())).await
+}
+#[tauri::command]
+async fn doh_test(app: tauri::AppHandle) -> Result<Value> {
+    worker(move || {
+        let p = cache(&app)?;
+        let cert = service::call(&ipc::Request::Certificate)?;
+        let ca = p.state.join("test-ca.pem");
+        korben_dns_core::atomic_write(
+            &ca,
+            cert["ca_pem"]
+                .as_str()
+                .ok_or("Certificate unavailable")?
+                .as_bytes(),
+        )?;
+        let result = runtime::doh_test(&p, 8443, "korben.info", "A", &ca);
+        let _ = std::fs::remove_file(ca);
+        result
+    })
+    .await
+}
+#[tauri::command]
+async fn enroll_doh(app: tauri::AppHandle, enabled: bool) -> Result<Value> {
+    worker(move || {
+        let _op = Operation::take()?;
+        let p = cache(&app)?;
+        let cert = service::call(&ipc::Request::Certificate)?;
+        #[cfg(not(windows))]
+        os::elevate(
+            &executable(&app)?,
+            &[if enabled {
+                "trust-system"
+            } else {
+                "untrust-system"
+            }
+            .into()],
+        )?;
+        trust::user(
+            &p,
+            cert["ca_pem"].as_str().ok_or("Certificate unavailable")?,
+            enabled,
+        )
+    })
+    .await
+}
+#[tauri::command]
+async fn clear_activity() -> Result<Value> {
+    worker(|| service::call(&ipc::Request::ClearActivity)).await
+}
+#[tauri::command]
+async fn repair(app: tauri::AppHandle) -> Result<Value> {
+    worker(move || {
+        let _op = Operation::take()?;
+        install(&app, true)?;
+        Ok(snapshot_sync(&app))
+    })
+    .await
+}
+/// Offered when the service stopped answering while the system still points
+/// at it: pauses the service and restores the previous network DNS settings.
+#[tauri::command]
+async fn restore_network(app: tauri::AppHandle, quit_after: bool) -> Result<Value> {
+    worker(move || {
+        let _op = Operation::take()?;
+        let _access = SERVICE_ACCESS.lock().unwrap_or_else(|error| error.into_inner());
+        if !service::can_restore() {
+            return Err("This resolver belongs to another user".into());
+        }
+        SESSION_OPENED.store(true, Ordering::Release);
+        os::elevate(&executable(&app)?, &["restore-network".into()])
+            .map_err(|_| "RESTORE_FAILED".to_owned())?;
+        let network = os::network(&service::paths(), "inspect").map_err(|_| "RESTORE_UNCONFIRMED".to_owned())?;
+        if !service::network_restored(&network) {
+            return Err("RESTORE_UNCONFIRMED".into());
+        }
+        if quit_after {
+            QUITTING.store(true, Ordering::Release);
+            EXIT_ALLOWED.store(true, Ordering::Release);
+            app.exit(0);
+        }
+        Ok(json!({"restored":true}))
+    })
+    .await
+}
+#[tauri::command]
+async fn uninstall(app: tauri::AppHandle) -> Result<Value> {
+    worker(move || {
+        let _op = Operation::take()?;
+        if let (Ok(p), Ok(cert)) = (cache(&app), service::call(&ipc::Request::Certificate)) {
+            let _ = trust::user(&p, cert["ca_pem"].as_str().unwrap_or_default(), false);
+        }
+        os::elevate(
+            &executable(&app)?,
+            &["uninstall-service".into(), "--owner".into(), os::owner()?],
+        )?;
+        let _ = app.autolaunch().disable();
+        Ok(snapshot_sync(&app))
+    })
+    .await
+}
+#[tauri::command]
+fn autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool> {
+    if enabled {
+        app.autolaunch().enable()
+    } else {
+        app.autolaunch().disable()
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(enabled)
+}
+#[tauri::command]
+async fn export_diagnostics(app: tauri::AppHandle) -> Result<bool> {
+    worker(move || {
+        let _op = Operation::take()?;
+        let snapshot = snapshot_sync(&app);
+        let trusted = cache(&app).ok().and_then(|paths| {
+            let certificate = service::call(&ipc::Request::Certificate).ok()?;
+            Some(trust::enrolled(&paths, certificate["ca_pem"].as_str()?))
+        });
+        let port = snapshot["status"]["port"].as_u64()
+            .and_then(|value| u16::try_from(value).ok()).filter(|port| *port != 0).unwrap_or(53);
+        let mut report = korben_dns_core::network_diagnostics::summary(&snapshot, &snapshot["network"]);
+        report["authority_network"] = json!(korben_dns_core::network_diagnostics::capture(&service::paths(), port));
+        report["doh_trusted"] = json!(trusted);
+        let file = app.dialog().file().set_file_name("KORBEN-DNS-diagnostic.json")
+            .add_filter("JSON", &["json"]).blocking_save_file();
+        let Some(file) = file else { return Ok(false) };
+        let path = file.into_path().map_err(|error| error.to_string())?;
+        korben_dns_core::atomic_write(&path, &serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?)?;
+        Ok(true)
+    }).await
+}
+#[tauri::command]
+fn hide(app: tauri::AppHandle) -> Result<()> {
+    app.get_webview_window("main")
+        .ok_or("Window unavailable")?
+        .hide()
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn quit(app: tauri::AppHandle) -> Result<()> {
+    let handle = app.clone();
+    let result = worker(move || {
+        let _op = Operation::take()?;
+        if QUITTING.swap(true, Ordering::AcqRel) {
+            return Err("Application is already stopping".into());
+        }
+        let _ = handle.emit("quit-intent", ());
+        let _access = SERVICE_ACCESS.lock().unwrap_or_else(|error| error.into_inner());
+        if let Err(error) = service::shutdown_ui() {
+            QUITTING.store(false, Ordering::Release);
+            return Err(error);
+        }
+        EXIT_ALLOWED.store(true, Ordering::Release);
+        handle.exit(0);
+        Ok(())
+    })
+    .await;
+    if let Err(ref error) = result {
+        show(&app, false);
+        let _ = app.emit("quit-error", error);
+    }
+    result
+}
+fn request_quit(app: &tauri::AppHandle) {
+    if QUITTING.load(Ordering::Acquire) { return; }
+    show(app, false);
+    let _ = app.emit("quit-requested", ());
+}
+#[tauri::command]
+fn copy(value: String, state: tauri::State<'_, ClipboardState>) -> Result<()> {
+    if value.len() > 4096 {
+        return Err("Clipboard value too long".into());
+    }
+    let mut clipboard = state.0.lock().map_err(|e| e.to_string())?;
+    if clipboard.is_none() {
+        *clipboard = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+    }
+    clipboard
+        .as_mut()
+        .unwrap()
+        .set_text(value)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn resize(app: tauri::AppHandle, settings: bool) -> Result<()> {
+    if let Some(w) = app.get_webview_window("main") {
+        let wanted: (f64, f64) = if settings { (900., 720.) } else { (400., 720.) };
+        let monitor = w
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| w.primary_monitor().ok().flatten());
+        let available = monitor
+            .as_ref()
+            .map(|m| {
+                (
+                    m.work_area().size.width as f64 / m.scale_factor() - 16.,
+                    m.work_area().size.height as f64 / m.scale_factor() - 48.,
+                )
+            })
+            .unwrap_or((1920., 1080.));
+        let size = (
+            wanted.0.min(available.0.max(320.)),
+            wanted.1.min(available.1.max(320.)),
+        );
+        w.set_min_size(Some(tauri::LogicalSize::new(
+            (if settings { 700_f64 } else { 360_f64 }).min(size.0),
+            420_f64.min(size.1),
+        )))
+        .map_err(|e| e.to_string())?;
+        w.set_size(tauri::LogicalSize::new(size.0, size.1))
+            .map_err(|e| e.to_string())?;
+        if let Some(monitor) = monitor {
+            let area = monitor.work_area();
+            let outer = w.outer_size().map_err(|e| e.to_string())?;
+            let position = w.outer_position().map_err(|e| e.to_string())?;
+            let max_x = area.position.x + area.size.width as i32 - outer.width as i32;
+            let max_y = area.position.y + area.size.height as i32 - outer.height as i32;
+            w.set_position(tauri::PhysicalPosition::new(
+                position
+                    .x
+                    .clamp(area.position.x, max_x.max(area.position.x)),
+                position
+                    .y
+                    .clamp(area.position.y, max_y.max(area.position.y)),
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+fn show(app: &tauri::AppHandle, settings: bool) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        let _ = w.emit("navigate", if settings { "general" } else { "home" });
+    }
+}
+fn main() {
+    tauri::Builder::default()
+        .manage(ClipboardState(std::sync::Mutex::new(None)))
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show(app, false)
+        }))
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .arg("--background")
+                .app_name("KORBEN DNS")
+                .build(),
+        )
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            snapshot,
+            power,
+            configure,
+            refresh_filters,
+            check_filter,
+            connection_test,
+            doh_test,
+            enroll_doh,
+            clear_activity,
+            repair,
+            uninstall,
+            restore_network,
+            autostart,
+            set_startup_dns,
+            export_diagnostics,
+            hide,
+            quit,
+            copy,
+            resize
+        ])
+        .setup(|app| {
+            let _ = resize(app.handle().clone(), false);
+            let fr = os::french(&os::current_language());
+            let open = MenuItem::with_id(
+                app,
+                "open",
+                if fr {
+                    "Ouvrir KORBEN DNS"
+                } else {
+                    "Open KORBEN DNS"
+                },
+                true,
+                None::<&str>,
+            )?;
+            let settings = MenuItem::with_id(
+                app,
+                "settings",
+                if fr { "Réglages…" } else { "Settings…" },
+                true,
+                None::<&str>,
+            )?;
+            let on = MenuItem::with_id(
+                app,
+                "on",
+                if fr { "Activer le DNS" } else { "Enable DNS" },
+                true,
+                None::<&str>,
+            )?;
+            let off = MenuItem::with_id(
+                app,
+                "off",
+                if fr {
+                    "Désactiver le DNS"
+                } else {
+                    "Disable DNS"
+                },
+                true,
+                None::<&str>,
+            )?;
+            let exit = MenuItem::with_id(
+                app,
+                "quit",
+                if fr {
+                    "Quitter KORBEN DNS"
+                } else {
+                    "Quit KORBEN DNS"
+                },
+                true,
+                None::<&str>,
+            )?;
+            let menu = Menu::with_items(app, &[&open, &settings, &on, &off, &exit])?;
+            let mut tray = TrayIconBuilder::with_id("korben-dns")
+                .menu(&menu)
+                .tooltip("KORBEN DNS")
+                .show_menu_on_left_click(false);
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            let tray_result = tray
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => show(app, false),
+                    "settings" => show(app, true),
+                    "quit" => request_quit(app),
+                    "on" | "off" => {
+                        show(app, false);
+                        let enabled = event.id.as_ref() == "on";
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = handle.emit("power-intent", enabled);
+                            let result = power(handle.clone(), enabled).await;
+                            let _ = handle.emit(
+                                "power-result",
+                                json!({"ok":result.is_ok(),"error":result.err()}),
+                            );
+                        });
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                    ) {
+                        show(tray.app_handle(), false);
+                    }
+                })
+                .build(app);
+            // GNOME and other Linux shells may have no StatusNotifier host. A visible
+            // window remains available, including on startup, in that situation.
+            if cfg!(target_os = "linux")
+                || tray_result.is_err()
+                || !std::env::args().any(|v| v == "--background")
+            {
+                show(app.handle(), false);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("KORBEN DNS could not start")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if !EXIT_ALLOWED.load(Ordering::Acquire) {
+                    api.prevent_exit();
+                    request_quit(app);
+                }
+            }
+        });
+}

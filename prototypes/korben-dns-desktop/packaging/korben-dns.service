@@ -1,0 +1,41 @@
+[Unit]
+Description=KORBEN DNS personal recursive resolver
+After=network-online.target
+Wants=network-online.target
+# A persistent failure (port taken, broken payload) must not restart forever.
+# Started on demand by its installed owner, never enabled at boot. While the
+# owning app is alive, a controller crash is retried without DNS fallback.
+# Quit or loss of the app session keeps localhost DNS, stops the resolver
+# and exits successfully, preventing a background service restart.
+StartLimitIntervalSec=600
+StartLimitBurst=12
+
+[Service]
+Type=simple
+ExecStart=/opt/korben-dns/bin/dns-personnel service
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=/var/lib/korben-dns /run/korben-dns -/etc/NetworkManager /etc/resolv.conf -/run/systemd/resolve -/run/NetworkManager -/etc/ufw -/etc/systemd/resolved.conf.d
+RuntimeDirectory=korben-dns
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

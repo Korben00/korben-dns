@@ -1,0 +1,101 @@
+KORBEN DNS 0.8.19 — Apple Silicon / macOS 26.0+
+
+PARTIAL NETWORK FAILURES
+If only some sites fail, the general checks may still pass and automatic
+fallback can remain on standby. In Settings → General → Fallback DNS, choose
+your provider and enable “Use this DNS now”. Public names go to the selected
+server over TLS, with DNSSEC validation, private names and filtering kept on
+this Mac. Turn the option off to return to automatic selection. An unavailable
+server is retried with a delay; the app shows the path actually in use. This
+option does not bypass DNSSEC failures or your filtering rules.
+
+Original project code: PolyForm Noncommercial 1.0.0, noncommercial use.
+Unbound and other dependencies keep their licenses; see the app's license notices.
+
+INSTALL OR UPDATE
+Open the DMG, drag KORBEN DNS.app to Applications and open that copy. Click Enable
+or Update service. Replacing the interface alone does not update the service.
+Settings and a valid DoH certificate are kept. Official packages use a Developer
+ID signature. Apple notarization is checked separately before publication.
+
+STOPPING RESTORES THE NETWORK DNS
+Disable stops Unbound and gives the Mac back the DNS recorded at activation.
+Quit does the same, then also stops its guard and controller. A forced app exit
+is detected and restores that DNS too. If macOS stops the service without the
+app, 127.0.0.1 and ::1 stay until the app opens again. Removing the service
+keeps localhost configured: change DNS in System Settings → Network → your
+connection → Details → DNS. Closing Settings leaves the app in the menu bar.
+
+NETWORKS THAT ENFORCE THEIR OWN DNS
+Some networks answer every DNS query themselves and refuse direct resolution.
+When the app measures this, it gives the Mac the network's DNS back and shows
+“Using your carrier’s DNS”; filtering and local DNSSEC validation are suspended
+meanwhile. The engine keeps measuring and takes the Mac's DNS back as soon as a
+validated direct resolution succeeds.
+
+Direct recursion requires a usable path to the authoritative DNS servers.
+The integrated fallback reaches a selected resolver over DNS over TLS (port
+853); it does not encrypt every direct exchange with authoritative servers.
+
+This option is off by default. Settings → General → “When your carrier enforces
+its DNS”, picker “On these networks”: “Carrier’s DNS (default)”, “Encrypted
+third-party DNS” (Quad9 · Switzerland, DNS4EU · European Union, Cloudflare ·
+United States or Google · United States, all unfiltered) or “Personal server…”
+(a TLS name, one to four IP addresses and a certificate from a public
+certificate authority, for example Let's Encrypt;
+certificates added to the keychain are not trusted). Google passes part of your
+IP address to the DNS servers of the websites you visit (EDNS Client Subnet);
+the app says so.
+
+Before reinstalling an older version, set this picker back to “Carrier’s DNS”:
+older versions do not read this setting.
+
+The fallback is used only when the interception is measured. The Mac then keeps
+KORBEN DNS: filtering, private names and DNSSEC validation stay on the Mac, and
+the chosen resolver sees the queries instead of your carrier. The menu always
+shows who resolves: “Sovereign resolution”, “Resolution delegated to
+<provider>” or “Resolution by your carrier”, with a menu bar icon of its own for
+each. In carrier mode without a fallback, it offers “Choose an encrypted
+third-party DNS…”. The engine rechecks direct resolution every ten minutes and
+on every network change. Port 853 blocked or resolver failing: back to the
+carrier's DNS. Leaving encrypted mode clears the cache, so no answer supplied by
+the third party is served as sovereign.
+
+Returning to direct DNS requires two fresh public resolutions validated with
+DNSSEC. A short trial can take a few seconds; on failure or a configuration
+change, the fallback is restored without claiming sovereign resolution.
+
+STARTUP
+Settings → General → Startup has two independent options:
+- Open at login opens the app in the menu bar after you sign in.
+- Enable DNS when the app opens applies at the next automatic or manual launch.
+  When off, the app opens paused and restores the network DNS. Changing this
+  choice does not affect the current resolver session.
+If macOS requests login-item approval, use the provided button. The engine
+never runs without the app; automatic app launch remains optional.
+
+LOCAL DNS
+Test connection checks the engine and the system DNS path. If another DNS is
+announced, the app shows its address. Use KORBEN
+DNS for this Mac reapplies localhost without restarting the engine. DNS enforced
+by a VPN must be adjusted in that VPN. Explicit activation reclaims network DNS;
+passive recovery still respects manual changes. The Mac's DNS moves to KORBEN
+DNS only after the engine's first answer.
+System DNS uses 127.0.0.1 and ::1. No certificate or browser setup is needed.
+If a browser enforces a different DNS provider, select system DNS to use
+KORBEN DNS. DoH setup is no longer shown in the interface.
+Recursion to authorities is not universally encrypted. By default, no
+third-party recursive DNS provider is configured.
+
+Private domains, private-subnet LAN sharing, optional AdGuard DNS lists and
+priority exceptions remain available. Optional activity stays in memory for five
+minutes. French is used when it is the primary system language; English otherwise.
+
+The 0.5.1 security review is retained. Filtering and 0.6.x/0.8.2 changes need their
+own review. See VALIDATION.md for tested environments and qualification limits.
+
+PERSONAL BLOCKS
+Settings → Filters → My blocks: example.org blocks only that name;
+*.example.org blocks its subdomains; ||example.org^ blocks both. No list
+needed. Always allow takes precedence. Other wildcards, regex and modifiers
+are not supported.

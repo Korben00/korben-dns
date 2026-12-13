@@ -1,0 +1,499 @@
+--- a/services/outside_network.c
++++ b/services/outside_network.c
+@@ -64,6 +64,12 @@
+ #ifdef HAVE_OPENSSL_SSL_H
+ #include <openssl/ssl.h>
+ #endif
++#if defined(HAVE_SSL) && defined(HAVE_OPENSSL_SSL_H) && \
++	OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(OPENSSL_NO_AES)
++#include <openssl/hmac.h>
++#include <openssl/rand.h>
++#define KORBEN_RELAY_CRYPTO 1
++#endif
+ #ifdef HAVE_X509_VERIFY_PARAM_SET1_HOST
+ #include <openssl/x509v3.h>
+ #endif
+@@ -79,6 +85,203 @@
+ #define MAX_PORT_RETRY 10000
+ /** number of retries on outgoing UDP queries */
+ #define OUTBOUND_UDP_RETRY 1
++
++#define RELAY_NONCE_SIZE 12
++#define RELAY_TAG_SIZE 16
++#define RELAY_REQUEST_HEADER (4 + RELAY_NONCE_SIZE)
++#define RELAY_RESPONSE_HEADER (4 + 2 * RELAY_NONCE_SIZE)
++#define RELAY_MAX_QUERY 1232
++#define RELAY_FRAME_SPACE (RELAY_REQUEST_HEADER + 17 + RELAY_TAG_SIZE)
++
++#ifdef KORBEN_RELAY_CRYPTO
++static int
++relay_hex(unsigned char c)
++{
++	if(c >= '0' && c <= '9') return c - '0';
++	if(c >= 'a' && c <= 'f') return c - 'a' + 10;
++	if(c >= 'A' && c <= 'F') return c - 'A' + 10;
++	return -1;
++}
++#endif
++
++/** Read process-start bridge settings.  Half-configured or unsupported
++ * settings are errors, never a request to send DNS directly. */
++static int
++relay_init(struct outside_network* outnet)
++{
++	const char* port = getenv("KORBEN_RELAY_PORT");
++	const char* token = getenv("KORBEN_RELAY_TOKEN");
++	if(!port && !token)
++		return 1;
++#ifdef KORBEN_RELAY_CRYPTO
++	if(port && token && strlen(port) >= 1 && strlen(port) <= 5 &&
++		strlen(token) == 64) {
++		static const uint8_t request_label[] = "KDR2 request";
++		static const uint8_t response_label[] = "KDR2 response";
++		uint8_t secret[32] = {0};
++		unsigned int value = 0, request_len = 0, response_len = 0;
++		size_t i;
++		int valid = 1;
++		for(i=0; port[i]; i++) {
++			if(port[i] < '0' || port[i] > '9')
++				return 0;
++			value = value * 10 + (unsigned int)(port[i] - '0');
++		}
++		if(value < 1024 || value > 65535)
++			return 0;
++		for(i=0; i<sizeof(secret); i++) {
++			int hi = relay_hex((unsigned char)token[i*2]);
++			int lo = relay_hex((unsigned char)token[i*2+1]);
++			if(hi < 0 || lo < 0) {
++				valid = 0;
++				break;
++			}
++			secret[i] = (uint8_t)(hi * 16 + lo);
++		}
++		if(valid && HMAC(EVP_sha256(), secret, sizeof(secret),
++			request_label, sizeof(request_label)-1,
++			outnet->relay_request_key, &request_len) &&
++			HMAC(EVP_sha256(), secret, sizeof(secret),
++				response_label, sizeof(response_label)-1,
++				outnet->relay_response_key, &response_len) &&
++			request_len == 32 && response_len == 32) {
++			outnet->relay_port = (uint16_t)value;
++		}
++		explicit_bzero(secret, sizeof(secret));
++		return outnet->relay_port != 0;
++	}
++#else
++	(void)outnet;
++#endif
++	return 0;
++}
++
++/** Target address in the authenticated payload, never used as the
++ * actual outgoing socket address when relay mode is enabled. */
++static size_t
++relay_target(const struct sockaddr_storage* addr, socklen_t addrlen,
++	uint8_t* payload)
++{
++	if(addr->ss_family == AF_INET &&
++		addrlen == (socklen_t)sizeof(struct sockaddr_in)) {
++		const struct sockaddr_in* ip = (const struct sockaddr_in*)addr;
++		if(ntohs(ip->sin_port) != UNBOUND_DNS_PORT)
++			return 0;
++		if(payload) {
++			payload[0] = 4;
++			memcpy(payload+1, &ip->sin_addr, 4);
++		}
++		return 5;
++	}
++#ifdef INET6
++	if(addr->ss_family == AF_INET6 &&
++		addrlen == (socklen_t)sizeof(struct sockaddr_in6)) {
++		const struct sockaddr_in6* ip = (const struct sockaddr_in6*)addr;
++		if(ntohs(ip->sin6_port) != UNBOUND_DNS_PORT || ip->sin6_scope_id)
++			return 0;
++		if(payload) {
++			payload[0] = 6;
++			memcpy(payload+1, &ip->sin6_addr, 16);
++		}
++		return 17;
++	}
++#endif
++	return 0;
++}
++
++static int
++relay_wrap_request(struct waiting_tcp* w)
++{
++#ifdef KORBEN_RELAY_CRYPTO
++	uint8_t plain[17 + RELAY_MAX_QUERY];
++	uint8_t* frame = w->relay_frame;
++	EVP_CIPHER_CTX* ctx;
++	size_t n = relay_target(&w->addr, w->addrlen, plain);
++	int len = 0, final = 0, ok = 0;
++	if(n == 0 || w->pkt_len > RELAY_MAX_QUERY)
++		return 0;
++	if(!(ctx = EVP_CIPHER_CTX_new()))
++		return 0;
++	memcpy(plain+n, w->pkt, w->pkt_len);
++	n += w->pkt_len;
++	memcpy(frame, "KDR2", 4);
++	if(RAND_bytes(frame+4, RELAY_NONCE_SIZE) == 1 &&
++		EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL,
++			w->outnet->relay_request_key, frame+4) == 1 &&
++		EVP_EncryptUpdate(ctx, NULL, &len, frame,
++			RELAY_REQUEST_HEADER) == 1 &&
++		EVP_EncryptUpdate(ctx, frame+RELAY_REQUEST_HEADER, &len,
++			plain, (int)n) == 1 && len == (int)n &&
++		EVP_EncryptFinal_ex(ctx, frame+RELAY_REQUEST_HEADER+n,
++			&final) == 1 && final == 0 &&
++		EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, RELAY_TAG_SIZE,
++			frame+RELAY_REQUEST_HEADER+n) == 1) {
++		w->relay_frame_len = RELAY_REQUEST_HEADER+n+RELAY_TAG_SIZE;
++		ok = 1;
++	}
++	explicit_bzero(plain, sizeof(plain));
++	EVP_CIPHER_CTX_free(ctx);
++	return ok;
++#else
++	(void)w;
++	return 0;
++#endif
++}
++
++/** Unwrap before DNS parsing, while the caller still must match the
++ * authenticated request nonce with the corresponding pending query. */
++static int
++relay_unwrap_response(struct outside_network* outnet, sldns_buffer* buffer,
++	uint8_t request_nonce[RELAY_NONCE_SIZE])
++{
++#ifdef KORBEN_RELAY_CRYPTO
++	EVP_CIPHER_CTX* ctx;
++	uint8_t* frame = sldns_buffer_begin(buffer);
++	size_t n = sldns_buffer_limit(buffer);
++	int len = 0, final = 0, ok = 0;
++	if(n < RELAY_RESPONSE_HEADER + RELAY_TAG_SIZE + LDNS_HEADER_SIZE ||
++		n > 65535 || memcmp(frame, "KDS2", 4) != 0)
++		return 0;
++	n -= RELAY_RESPONSE_HEADER + RELAY_TAG_SIZE;
++	if(!(ctx = EVP_CIPHER_CTX_new()))
++		return 0;
++	if(EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL,
++		outnet->relay_response_key, frame+4) == 1 &&
++		EVP_DecryptUpdate(ctx, NULL, &len, frame,
++			RELAY_RESPONSE_HEADER) == 1 &&
++		EVP_DecryptUpdate(ctx, frame+RELAY_RESPONSE_HEADER, &len,
++			frame+RELAY_RESPONSE_HEADER, (int)n) == 1 && len == (int)n &&
++		EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, RELAY_TAG_SIZE,
++			frame+RELAY_RESPONSE_HEADER+n) == 1 &&
++		EVP_DecryptFinal_ex(ctx, frame+RELAY_RESPONSE_HEADER+n,
++			&final) == 1 && final == 0) {
++		memcpy(request_nonce, frame+4+RELAY_NONCE_SIZE, RELAY_NONCE_SIZE);
++		memmove(frame, frame+RELAY_RESPONSE_HEADER, n);
++		sldns_buffer_set_position(buffer, 0);
++		sldns_buffer_set_limit(buffer, n);
++		ok = 1;
++	}
++	EVP_CIPHER_CTX_free(ctx);
++	return ok;
++#else
++	(void)outnet;
++	(void)buffer;
++	(void)request_nonce;
++	return 0;
++#endif
++}
++
++static uint8_t*
++waiting_tcp_wire(struct waiting_tcp* w)
++{
++	return w->relay_frame ? w->relay_frame : w->pkt;
++}
++
++static size_t
++waiting_tcp_wire_len(struct waiting_tcp* w)
++{
++	return w->relay_frame ? w->relay_frame_len : w->pkt_len;
++}
+ 
+ /** initiate TCP transaction for serviced query */
+ static void serviced_tcp_initiate(struct serviced_query* sq, sldns_buffer* buff);
+@@ -638,8 +841,8 @@
+ 	verbose(VERB_CLIENT, "outnet_tcp_take_query_setup: setup packet to write "
+ 		"len %d timeout %d msec",
+ 		(int)w->pkt_len, w->timeout);
+-	pend->c->tcp_write_pkt = w->pkt;
+-	pend->c->tcp_write_pkt_len = w->pkt_len;
++	pend->c->tcp_write_pkt = waiting_tcp_wire(w);
++	pend->c->tcp_write_pkt_len = waiting_tcp_wire_len(w);
+ 	pend->c->tcp_write_and_read = 1;
+ 	pend->c->tcp_write_byte_count = 0;
+ 	pend->c->tcp_is_reading = 0;
+@@ -670,6 +873,30 @@
+ 	log_assert(w->addrlen > 0);
+ 	pend->c->tcp_do_toggle_rw = 0;
+ 	pend->c->tcp_do_close = 0;
++
++	if(w->outnet->relay_port) {
++		struct sockaddr_storage local;
++		socklen_t local_len = 0;
++		if(!w->relay_frame || w->ssl_upstream ||
++			!ipstrtoaddr("127.0.0.1", w->outnet->relay_port,
++				&local, &local_len))
++			return 0;
++		s = outnet_get_tcp_fd(&local, local_len, 0, 0, 1);
++		if(s == -1)
++			return 0;
++		if(!fd_set_nonblock(s)) {
++			sock_close(s);
++			return 0;
++		}
++		pend->pi = NULL;
++#ifdef USE_MSG_FASTOPEN
++		pend->c->tcp_do_fastopen = 0;
++#endif
++		if(!outnet_tcp_connect(s, &local, local_len))
++			return 0;
++		/* Keep the selected authority in w->addr and the reuse key. */
++		goto connected;
++	}
+ 
+ 	/* Consistency check, if we have ssl_upstream but no sslctx, then
+ 	 * log an error and return failure.
+@@ -790,6 +1017,7 @@
+ 			return 0;
+ 		}
+ 	}
++connected:
+ 	w->next_waiting = (void*)pend;
+ 	w->outnet->num_tcp_outgoing++;
+ 	w->outnet->tcp_free = pend->next_free;
+@@ -1017,6 +1245,11 @@
+ 		/* re-select an ID when moving to a new TCP buffer */
+ 		w->id = tcp_select_id(outnet, reuse);
+ 		LDNS_ID_SET(w->pkt, w->id);
++		if(w->relay_frame && !relay_wrap_request(w)) {
++			waiting_tcp_callback(w, NULL, NETEVENT_CLOSED, NULL);
++			waiting_tcp_delete(w);
++			continue;
++		}
+ 		if(reuse) {
+ 			log_reuse_tcp(VERB_CLIENT, "use free buffer for waiting tcp: "
+ 				"found reuse", reuse);
+@@ -1106,8 +1339,8 @@
+ 	 * can get written on a new socket */
+ 	struct waiting_tcp* w;
+ 	if(pend->query && pend->query->error_count == 0 &&
+-		pend->c->tcp_write_pkt == pend->query->pkt &&
+-		pend->c->tcp_write_pkt_len == pend->query->pkt_len) {
++		pend->c->tcp_write_pkt == waiting_tcp_wire(pend->query) &&
++		pend->c->tcp_write_pkt_len == waiting_tcp_wire_len(pend->query)) {
+ 		/* since the current query is not written, it can also
+ 		 * move to a free buffer */
+ 		if(verbosity >= VERB_CLIENT && pend->query->pkt_len > 12+2+2 &&
+@@ -1367,8 +1600,8 @@
+ 		/* the packet we want to write has been written. */
+ 		verbose(VERB_ALGO, "outnet tcp pkt was written event");
+ 		log_assert(c == pend->c);
+-		log_assert(pend->query->pkt == pend->c->tcp_write_pkt);
+-		log_assert(pend->query->pkt_len == pend->c->tcp_write_pkt_len);
++		log_assert(waiting_tcp_wire(pend->query) == pend->c->tcp_write_pkt);
++		log_assert(waiting_tcp_wire_len(pend->query) == pend->c->tcp_write_pkt_len);
+ 		pend->c->tcp_write_pkt = NULL;
+ 		pend->c->tcp_write_pkt_len = 0;
+ 		/* the pend.query is already in tree_by_id */
+@@ -1401,8 +1634,12 @@
+ 		reuse_move_writewait_away(outnet, pend);
+ 		/* pass error below and exit */
+ 	} else {
++		uint8_t request_nonce[RELAY_NONCE_SIZE];
+ 		/* check ID */
+-		if(sldns_buffer_limit(c->buffer) < sizeof(uint16_t)) {
++		if(outnet->relay_port &&
++			!relay_unwrap_response(outnet, c->buffer, request_nonce)) {
++			error = NETEVENT_CLOSED;
++		} else if(sldns_buffer_limit(c->buffer) < sizeof(uint16_t)) {
+ 			log_addr(VERB_QUERY, 
+ 				"outnettcp: bad ID in reply, too short, from:",
+ 				&pend->reuse.addr, pend->reuse.addrlen);
+@@ -1417,6 +1654,10 @@
+ 			 * gets a reply is assumed to not be waiting to be
+ 			 * sent. */
+ 			if(w && (w->on_tcp_waiting_list || w->write_wait_queued))
++				w = NULL;
++			if(w && outnet->relay_port && (!w->relay_frame ||
++				memcmp(w->relay_frame+4, request_nonce,
++					RELAY_NONCE_SIZE) != 0))
+ 				w = NULL;
+ 		}
+ 	}
+@@ -1786,6 +2027,11 @@
+ 		log_err("malloc failed");
+ 		return NULL;
+ 	}
++	if(!relay_init(outnet) || (outnet->relay_port && num_tcp == 0)) {
++		log_err("invalid KORBEN DNS relay transport configuration");
++		outside_network_delete(outnet);
++		return NULL;
++	}
+ 	comm_base_timept(base, &outnet->now_secs, &outnet->now_tv);
+ 	outnet->base = base;
+ 	outnet->num_tcp = num_tcp;
+@@ -1799,7 +2045,7 @@
+ 	outnet->sslctx = sslctx;
+ 	outnet->tls_use_sni = tls_use_sni;
+ #ifdef USE_DNSTAP
+-	outnet->dtenv = dtenv;
++	outnet->dtenv = outnet->relay_port ? NULL : dtenv;
+ #else
+ 	(void)dtenv;
+ #endif
+@@ -1809,7 +2055,7 @@
+ 	outnet->unwanted_action = unwanted_action;
+ 	outnet->unwanted_param = unwanted_param;
+ 	outnet->use_caps_for_id = use_caps_for_id;
+-	outnet->do_udp = do_udp;
++	outnet->do_udp = outnet->relay_port ? 0 : do_udp;
+ 	outnet->tcp_mss = tcp_mss;
+ 	outnet->ip_dscp = dscp;
+ 	outnet->shared_ports = shared_ports;
+@@ -1963,6 +2209,8 @@
+ {
+ 	if(!outnet)
+ 		return;
++	explicit_bzero(outnet->relay_request_key, sizeof(outnet->relay_request_key));
++	explicit_bzero(outnet->relay_response_key, sizeof(outnet->relay_response_key));
+ 	outnet->want_to_quit = 1;
+ 	/* check every element, since we can be called on malloc error */
+ 	if(outnet->pending) {
+@@ -2328,6 +2576,9 @@
+ 	struct timeval tv;
+ 	struct outside_network* outnet = pend->sq->outnet;
+ 
++	if(outnet->relay_port)
++		return 0;
++
+ 	/* select id */
+ 	if(!select_id(outnet, pend, packet)) {
+ 		return 0;
+@@ -2385,7 +2636,10 @@
+ pending_udp_query(struct serviced_query* sq, struct sldns_buffer* packet,
+ 	int timeout, comm_point_callback_type* cb, void* cb_arg)
+ {
+-	struct pending* pend = (struct pending*)calloc(1, sizeof(*pend));
++	struct pending* pend;
++	if(sq->outnet->relay_port)
++		return NULL;
++	pend = (struct pending*)calloc(1, sizeof(*pend));
+ 	if(!pend) return NULL;
+ 	pend->outnet = sq->outnet;
+ 	pend->sq = sq;
+@@ -2548,11 +2802,21 @@
+ 	struct pending_tcp* pend = sq->outnet->tcp_free;
+ 	struct reuse_tcp* reuse = NULL;
+ 	struct waiting_tcp* w;
++	size_t relay_space = 0;
+ 
+ 	verbose(VERB_CLIENT, "pending_tcp_query");
+ 	if(sldns_buffer_limit(packet) < sizeof(uint16_t)) {
+ 		verbose(VERB_ALGO, "pending tcp query with too short buffer < 2");
+ 		return NULL;
++	}
++	if(sq->outnet->relay_port) {
++		size_t len = sldns_buffer_limit(packet);
++		if(sq->ssl_upstream || sq->tls_auth_name ||
++			len < LDNS_HEADER_SIZE || len > RELAY_MAX_QUERY ||
++			LDNS_RD_WIRE(sldns_buffer_begin(packet)) ||
++			!relay_target(&sq->addr, sq->addrlen, NULL))
++			return NULL;
++		relay_space = RELAY_FRAME_SPACE + len;
+ 	}
+ 
+ 	/* find out if a reused stream to the target exists */
+@@ -2579,7 +2843,7 @@
+ 
+ 	/* allocate space to store query */
+ 	w = (struct waiting_tcp*)malloc(sizeof(struct waiting_tcp) 
+-		+ sldns_buffer_limit(packet));
++		+ sldns_buffer_limit(packet) + relay_space);
+ 	if(!w) {
+ 		return NULL;
+ 	}
+@@ -2589,12 +2853,19 @@
+ 	}
+ 	w->pkt = (uint8_t*)w + sizeof(struct waiting_tcp);
+ 	w->pkt_len = sldns_buffer_limit(packet);
++	w->relay_frame = relay_space ? w->pkt+w->pkt_len : NULL;
++	w->relay_frame_len = 0;
+ 	memmove(w->pkt, sldns_buffer_begin(packet), w->pkt_len);
+ 	w->id = tcp_select_id(sq->outnet, reuse);
+ 	LDNS_ID_SET(w->pkt, w->id);
+ 	memcpy(&w->addr, &sq->addr, sq->addrlen);
+ 	w->addrlen = sq->addrlen;
+ 	w->outnet = sq->outnet;
++	if(w->relay_frame && !relay_wrap_request(w)) {
++		comm_timer_delete(w->timer);
++		free(w);
++		return NULL;
++	}
+ 	w->on_tcp_waiting_list = 0;
+ 	w->next_waiting = NULL;
+ 	w->cb = callback;
+@@ -3006,9 +3277,11 @@
+ 		edns.ext_rcode = 0;
+ 		edns.edns_version = EDNS_ADVERTISED_VERSION;
+ 		edns.opt_list_in = NULL;
+-		edns.opt_list_out = sq->opt_list;
++		edns.opt_list_out = sq->outnet->relay_port ? NULL : sq->opt_list;
+ 		edns.opt_list_inplace_cb_out = NULL;
+ 		edns.udp_size = serviced_query_udp_size(sq, sq->status);
++		if(sq->outnet->relay_port && edns.udp_size > 1232)
++			edns.udp_size = 1232;
+ 		edns.bits = 0;
+ 		if((sq->dnssec & EDNS_DO))
+ 			edns.bits = EDNS_DO;
+@@ -3791,7 +4064,10 @@
+ 	struct sockaddr_storage* to_addr, socklen_t to_addrlen)
+ {
+ 	struct comm_point* cp;
+-	int fd = fd_for_dest(outnet, to_addr, to_addrlen);
++	int fd;
++	if(outnet->relay_port)
++		return NULL;
++	fd = fd_for_dest(outnet, to_addr, to_addrlen);
+ 	if(fd == -1) {
+ 		return NULL;
+ 	}
+@@ -3894,7 +4170,10 @@
+ 	sldns_buffer* query, int timeout, int ssl, char* host)
+ {
+ 	struct comm_point* cp;
+-	int fd = outnet_get_tcp_fd(to_addr, to_addrlen, outnet->tcp_mss,
++	int fd;
++	if(outnet->relay_port)
++		return NULL;
++	fd = outnet_get_tcp_fd(to_addr, to_addrlen, outnet->tcp_mss,
+ 		outnet->ip_dscp, ssl);
+ 	if(fd == -1) {
+ 		return 0;
+@@ -3970,7 +4249,10 @@
+ {
+ 	/* cp calls cb with err=NETEVENT_DONE when transfer is done */
+ 	struct comm_point* cp;
+-	int fd = outnet_get_tcp_fd(to_addr, to_addrlen, outnet->tcp_mss,
++	int fd;
++	if(outnet->relay_port)
++		return NULL;
++	fd = outnet_get_tcp_fd(to_addr, to_addrlen, outnet->tcp_mss,
+ 		outnet->ip_dscp, ssl);
+ 	if(fd == -1) {
+ 		return 0;
+@@ -4018,7 +4300,8 @@
+ {
+ 	size_t s;
+ 	if(!w) return 0;
+-	s = sizeof(*w) + w->pkt_len;
++	s = sizeof(*w) + w->pkt_len +
++		(w->relay_frame ? RELAY_FRAME_SPACE + w->pkt_len : 0);
+ 	if(w->timer)
+ 		s += comm_timer_get_mem(w->timer);
+ 	return s;
