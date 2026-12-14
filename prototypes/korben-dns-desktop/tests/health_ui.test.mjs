@@ -24,6 +24,12 @@ function render(state, language = 0, enabled = true, reason = undefined, network
  const snapshot = {installed:true,status:{running:enabled,phase:enabled?'recursive_local_root':'paused',health:state?{state,checked_at:Date.now()/1000,upstream_attempt_reason:reason,network_failure:networkFailure}:undefined,...(relayed?{resolution_mode:'relay',fallback_label:'Relais personnalisé'}:{})},preferences:{enabled,share_lan:false}};
  return display(snapshot,language);
 }
+test('a slow first contact has no verified status or editable controls',()=>{
+ const html=display({},1,{slowPoll:true});
+ assert.match(html,/Connexion au service/);
+ assert.match(html,/id="power"[^>]+disabled/);
+ assert.doesNotMatch(html,/Service indisponible|État à confirmer|overview ready|DNS désactivé/);
+});
 test('local listener readiness never implies public DNS readiness',()=>{
  for(const state of [undefined,'checking']) for(const language of [0,1]){
   const html=render(state,language);

@@ -33,7 +33,7 @@ cd prototypes/dns-personnel-macos
 cargo fetch --locked
 python3 scripts/bootstrap.py
 python3 scripts/build.py
-python3 scripts/disk_image.py "dist/KORBEN DNS.app" "dist/KORBEN-DNS-0.8.21-macOS-arm64.dmg"
+python3 scripts/disk_image.py "dist/KORBEN DNS.app" "dist/KORBEN-DNS-0.8.22-macOS-arm64.dmg"
 ```
 
 Le dernier script ouvre uniquement l’interface pour son contrôle graphique, sans

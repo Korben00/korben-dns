@@ -35,6 +35,24 @@ async function desktop(context){
  return {service,handlers,requests,click,tick,timeouts,dialog,elements,events,get html(){return html;},get writes(){return writes;}};
 }
 
+test('adding a versioned filter preserves the URL, explains invalid links and prevents duplicates',async context=>{
+ const ui=await desktop(context);
+ const address='https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt';
+ const link={value:''},submit={},hint={},form={};
+ Object.assign(ui.elements,{'#list-name':{value:'HaGeZi Pro'},'#list-url':link,'#modal-cancel':{},'#modal-submit':submit,'#form-hint':hint,'#modal-form':form});
+ Object.assign(ui.dialog,{querySelector(){},addEventListener(name,handler){this[name]=handler;},removeEventListener(name){delete this[name];}});
+ ui.handlers.configure=({preferences})=>({...ui.service,preferences});
+ await ui.click('filter-add');
+ link.value='https://user@cdn.jsdelivr.net/list.txt';ui.dialog.input();
+ assert.ok(submit.disabled);assert.match(hint.textContent,/URL HTTPS/);
+ link.value=address;ui.dialog.input();
+ assert.equal(submit.disabled,false);assert.equal(hint.textContent,'');
+ await form.onsubmit({preventDefault(){}});
+ assert.ok(!ui.dialog.open);assert.ok(ui.requests.includes('configure'));
+ await ui.click('filter-add');
+ assert.ok(submit.disabled);assert.match(hint.textContent,/déjà/);
+});
+
 test('tray and home quit require a choice; cancellation and keeping DNS never invoke restore',async context=>{
  const ui=await desktop(context);
  await ui.click('quit');assert.ok(ui.dialog.open);
@@ -112,6 +130,9 @@ test('a start acknowledgement waits for running state and a fresh health check',
  ui.handlers.power=({enabled})=>({installed:true,status:{phase:'starting',running:false},preferences:{enabled}});
  await ui.click('power');
  assert.match(ui.html,/class="power pending"/);
+ ui.timeouts.get(10000)();
+ assert.match(ui.html,/Activation du DNS/);
+ assert.doesNotMatch(ui.html,/Service indisponible|État à confirmer|overview ready/);
  ui.service.preferences.enabled=true;
  ui.service.status={phase:'recursive_remote_root',running:true,health:{state:'checking'}};
  confirmation.resolve(structuredClone(ui.service));await settle();
@@ -122,12 +143,49 @@ test('a start acknowledgement waits for running state and a fresh health check',
  ui.tick();await settle();assert.match(ui.html,/overview ready/);
 });
 
+test('a reopening controller can take longer than one refresh without announcing an outage',async context=>{
+ const ui=await desktop(context);
+ ui.service.status={phase:'starting',running:false};
+ ui.tick();await settle();
+ const response=deferred();ui.handlers.snapshot=()=>response.promise;
+ ui.tick();ui.timeouts.get(10000)();
+ assert.match(ui.html,/Activation du DNS/);
+ assert.doesNotMatch(ui.html,/Service indisponible|État à confirmer|192\.168\.1\.30|overview ready/);
+ await ui.click('share');assert.ok(!ui.requests.includes('configure'));
+ response.resolve({installed:true,status:{phase:'unavailable',running:false}});await settle();
+ assert.match(ui.html,/Service indisponible/);
+ assert.doesNotMatch(ui.html,/Activation du DNS/);
+});
+
+test('help distinguishes removing the service from pausing it',async context=>{
+ const ui=await desktop(context);
+ await ui.click('',{page:'help'});
+ assert.match(ui.html,/Rétablit les anciens DNS du réseau et supprime le service et ses réglages/);
+ assert.doesNotMatch(ui.html,/Localhost reste configuré/);
+});
+
+test('a real engine failure ends activation immediately and is not an IPC outage',async context=>{
+ const ui=await desktop(context);
+ ui.service.preferences.enabled=false;
+ ui.service.status={phase:'paused',running:false};
+ ui.tick();await settle();
+ ui.handlers.power=({enabled})=>({installed:true,status:{phase:'starting',running:false},preferences:{enabled}});
+ ui.handlers.snapshot=()=>({installed:true,status:{phase:'error',running:false,message:'Failed <startup>'},preferences:{enabled:true}});
+ await ui.click('power');await settle();
+ assert.match(ui.html,/Échec du démarrage du DNS/);
+ assert.doesNotMatch(ui.html,/Service indisponible|class="power pending"|overview ready/);
+ await ui.click('',{page:'help'});
+ assert.match(ui.html,/Failed &lt;startup&gt;/);
+ assert.doesNotMatch(ui.html,/<startup>/);
+});
+
 test('slow or missing snapshots hide obsolete LAN state and block edits until recovery',async context=>{
  const ui=await desktop(context);
  const read=deferred();ui.handlers.snapshot=()=>read.promise;
  ui.tick();ui.timeouts.get(10000)();
  assert.match(ui.html,/État à confirmer/);
- assert.doesNotMatch(ui.html,/192\.168\.1\.30|overview ready/);
+ assert.match(ui.html,/En attente de la réponse du service local/);
+ assert.doesNotMatch(ui.html,/192\.168\.1\.30|overview ready|Service indisponible|aria-checked="true"[^>]*aria-busy/);
  await ui.click('share');assert.ok(!ui.requests.includes('configure'));
  read.resolve({installed:true,status:{phase:'unavailable',running:false}});await settle();
  assert.doesNotMatch(ui.html,/192\.168\.1\.30|23 règles/);

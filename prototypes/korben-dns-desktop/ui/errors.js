@@ -14,6 +14,8 @@ const messages = new Map([
 ]);
 export function localizeError(error, language) {
  const message = String(error);
+ if(message==='The installation did not complete successfully')return language==='fr'?'L’opération sur le service a échoué. Si la réparation échoue aussi, relancez l’installeur de KORBEN DNS.':'The service operation failed. If repair also fails, run the KORBEN DNS installer again.';
+ if(message==='The DNS service did not attach to this application')return language==='fr'?'Le service DNS n’a pas répondu à l’application. Réessayez ou ouvrez Aide pour le réparer.':message;
  if(message==='RESTORE_FAILED')return language==='fr'?'Restauration annulée ou interrompue. Vérifiez le service avant de réessayer.':'Restoration canceled or interrupted. Check the service before retrying.';
  if(message==='RESTORE_UNCONFIRMED')return language==='fr'?'Les DNS du réseau ne sont pas confirmés. Vérifiez la connexion et les réglages DNS. L’application reste ouverte.':'Network DNS settings could not be confirmed. Check your connection and DNS settings. The app will stay open.';
  if(message==='STATE_ENTRY_BLOCKED')return language==='fr'?'Le dossier de données du service est temporairement bloqué ou indisponible. Redémarrez l’ordinateur puis réessayez.':'The service data folder is temporarily locked or unavailable. Restart the computer and try again.';

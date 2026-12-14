@@ -9,6 +9,7 @@ $global:Dhcp = @{ 2 = @('192.168.1.1'); 23 = @('fe80::1') }
 $global:Servers = @{ 2 = $global:Dhcp[2]; 23 = $global:Dhcp[23] }
 $global:Writes = 0
 function global:Get-NetAdapter { [pscustomobject]@{ Name='Ethernet'; Status='Up'; HardwareInterface=$true; ifIndex=7; InterfaceGuid=$global:Guid } }
+function global:Get-NetIPAddress { [pscustomobject]@{ IPAddress='192.168.1.3'; PrefixLength=24 } }
 function global:Get-DnsClientServerAddress {
     if ($global:PendingReads -gt 0) {
         $global:PendingReads--
@@ -16,16 +17,29 @@ function global:Get-DnsClientServerAddress {
     }
     foreach ($family in 2, 23) { [pscustomobject]@{ InterfaceIndex=7; AddressFamily=$family; ServerAddresses=@($global:Servers[$family]) } }
 }
-function global:Set-DnsClientServerAddress($InputObject, $ServerAddresses, [switch]$ResetServerAddresses) {
+function global:Start-Process($FilePath, $ArgumentList, $WindowStyle, [switch]$Wait, [switch]$PassThru) {
+    if ($FilePath -ne [IO.Path]::Combine([Environment]::SystemDirectory,'netsh.exe') -or !$Wait -or !$PassThru -or
+        ($ArgumentList -join ' ') -notmatch '^interface ipv(4|6) set dnsservers name=7 source=dhcp$') { throw 'Unexpected network command' }
+    $family = if ($Matches[1] -eq '4') { 2 } else { 23 }
+    if ($global:FailReset) { return [pscustomobject]@{ ExitCode=1 } }
     $global:Writes++
-    if ($global:DelayReset -and $ResetServerAddresses -and $InputObject.AddressFamily -eq 2) {
+    if ($global:DelayReset -and $family -eq 2) {
         $global:PendingReads = 3
-        return
+    } elseif ($global:IgnoreFamily -ne $family) {
+        $global:Servers[$family] = $global:Dhcp[$family]
     }
-    if ($global:IgnoreFamily -eq [int]$InputObject.AddressFamily) { return }
-    $global:Servers[[int]$InputObject.AddressFamily] = if ($ResetServerAddresses) { $global:Dhcp[[int]$InputObject.AddressFamily] } else { @($ServerAddresses) }
+    [pscustomobject]@{ ExitCode=0 }
 }
-function global:Get-ItemProperty { [pscustomobject]@{ NameServer='' } }
+function global:Set-DnsClientServerAddress($InputObject, $ServerAddresses, [switch]$ResetServerAddresses) {
+    if ($ResetServerAddresses) { throw 'ResetServerAddresses resets both families' }
+    $global:Writes++
+    if ($global:IgnoreFamily -eq [int]$InputObject.AddressFamily) { return }
+    $global:Servers[[int]$InputObject.AddressFamily] = @($ServerAddresses)
+}
+function global:Get-ItemProperty($LiteralPath) {
+    $original = if ($LiteralPath -like '*\Tcpip\*') { $global:StaticIPv4 } else { '' }
+    [pscustomobject]@{ NameServer=$original }
+}
 function global:Clear-DnsClientCache {}
 function global:Get-NetFirewallRule {}
 function global:Remove-NetFirewallRule {}
@@ -64,6 +78,20 @@ try {
     $initialWrites = $global:Writes
     $result = Invoke-Helper restore
     Check ($result.restored -and $global:PendingReads -eq 0 -and $global:Writes -eq ($initialWrites + 2) -and !(Test-Path (Join-Path $state 'network.json'))) 'delayed DHCP confirmation waits without repeating writes'
+    $global:DelayReset = $false
+    $global:StaticIPv4 = '192.168.1.53'
+    $global:Servers[2] = @($global:StaticIPv4)
+    $null = Invoke-Helper activate
+    $global:FailReset = $true
+    $null = & $helper -Action restore -State $state 2>$null
+    Check ($LASTEXITCODE -eq 1 -and (Test-Path (Join-Path $state 'network.json'))) 'a failed family reset retains the recovery snapshot'
+    $global:FailReset = $false
+    $global:LASTEXITCODE = 0
+    $null = Invoke-Helper restore
+    Check (($global:Servers[2] -join ',') -eq $global:StaticIPv4 -and ($global:Servers[23] -join ',') -eq 'fe80::1') 'resetting IPv6 does not erase static IPv4 DNS'
+    $global:Servers[2] = @()
+    $global:Servers[23] = @('fec0:0:0:ffff::1','fec0:0:0:ffff::2','fec0:0:0:ffff::3')
+    Check ((Invoke-Helper inspect).route.default_servers.Count -eq 0) 'Windows fallback placeholders alone cannot confirm restoration'
 } finally {
     Remove-Item -Recurse -Force $state
 }

@@ -103,24 +103,26 @@ fn install(app: &tauri::AppHandle, repair: bool) -> Result<()> {
     if repair {
         args.push("--repair".into());
     }
-    os::elevate(&exe, &args)?;
-    for _ in 0..50 {
-        if service::call(&ipc::Request::Inspect).is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    os::elevate(&exe, &args)
+}
+fn attached_view(app: &tauri::AppHandle) -> Result<Value> {
+    let mode = (!SESSION_OPENED.load(Ordering::Acquire)).then(|| startup_dns(app));
+    let view = service::open_ui(std::process::id(), mode)?;
+    SESSION_OPENED.store(true, Ordering::Release);
+    if view.get("status").is_some() {
+        Ok(view)
+    } else {
+        service::call(&ipc::Request::Inspect)
     }
-    Err("The installed service has not answered yet. Open Help to repair it.".into())
 }
 fn snapshot_sync(app: &tauri::AppHandle) -> Value {
     let _access = SERVICE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
-    if !QUITTING.load(Ordering::Acquire) {
-        let mode = (!SESSION_OPENED.load(Ordering::Acquire)).then(|| startup_dns(app));
-        if service::open_ui(std::process::id(), mode).is_ok() {
-            SESSION_OPENED.store(true, Ordering::Release);
-        }
-    }
-    with_app_settings(app, service::ui_info())
+    let response = if QUITTING.load(Ordering::Acquire) {
+        service::call(&ipc::Request::Inspect)
+    } else {
+        attached_view(app)
+    };
+    with_app_settings(app, service::ui_info(response))
 }
 fn with_app_settings(app: &tauri::AppHandle, mut snapshot: Value) -> Value {
     snapshot["language"] = json!(if os::french(&os::current_language()) {
@@ -142,16 +144,22 @@ async fn snapshot(app: tauri::AppHandle) -> Result<Value> {
 async fn power(app: tauri::AppHandle, enabled: bool) -> Result<Value> {
     worker(move || {
         let _op = Operation::take()?;
+        let _access = SERVICE_ACCESS.lock().unwrap_or_else(|error| error.into_inner());
         SESSION_OPENED.store(true, Ordering::Release);
         if enabled && service::installation_missing()? {
             install(&app, false)?;
         }
-        service::attach_ui(std::process::id())?;
-        let snapshot = service::call(if enabled {
-            &ipc::Request::Start
+        let snapshot = if enabled {
+            let view = service::open_ui(std::process::id(), Some(true))?;
+            if view.get("status").is_some() {
+                view
+            } else {
+                service::call(&ipc::Request::Start)?
+            }
         } else {
-            &ipc::Request::Stop
-        })?;
+            service::attach_ui(std::process::id())?;
+            service::call(&ipc::Request::Stop)?
+        };
         Ok(with_app_settings(&app, snapshot))
     })
     .await
@@ -227,8 +235,9 @@ async fn clear_activity() -> Result<Value> {
 async fn repair(app: tauri::AppHandle) -> Result<Value> {
     worker(move || {
         let _op = Operation::take()?;
+        let _access = SERVICE_ACCESS.lock().unwrap_or_else(|error| error.into_inner());
         install(&app, true)?;
-        Ok(snapshot_sync(&app))
+        Ok(with_app_settings(&app, attached_view(&app)?))
     })
     .await
 }

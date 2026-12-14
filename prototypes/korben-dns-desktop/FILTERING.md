@@ -19,6 +19,8 @@ amont et identifié dans les sources et la provenance du moteur.
 
 1. Ouvrir Réglages → Filtres et activer le filtrage.
 2. Saisir un domaine dans Mes blocages, ou choisir Ajouter AdGuard DNS / Ajouter une liste avec son URL HTTPS directe.
+   Pour HaGeZi, choisir le format Adblock et conserver le `@latest` dans le chemin.
+   Exemple pour Light : `https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt`.
 3. Consulter le nombre de règles chargées, les règles incompatibles et la date
    de mise à jour. Un échec de téléchargement conserve la dernière copie valide. Un cache endommagé ou une limite totale dépassée sont signalés sans prétendre que la source est appliquée.
 4. En cas de faux positif, saisir le nom dans Vérifier un domaine puis choisir

@@ -9,6 +9,14 @@ test('source error messages distinguish retained downloads from unavailable or o
   assert.equal(renderFilters({...context,view}).includes(filterStrings.lastGood[0]),code==='FILTER_FETCH',code);
  }
 });
+test('HaGeZi CDN versions belong to the path, not to the server credentials',()=>{
+ const address='https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt';
+ assert.equal(normalizeFilterURL(address),address);
+ assert.equal(normalizeFilterURL('https://CDN.JSDELIVR.NET:443/gh/hagezi/dns-blocklists@latest/adblock/light.txt'),address);
+ for(const prefix of ['@','reader@','reader:password@']){
+  assert.equal(normalizeFilterURL(address.replace('://',`://${prefix}`)),null);
+ }
+});
 test('subscription and exception forms reject unsafe or duplicate-normalized inputs',()=>{
  assert.equal(normalizeFilterURL(' https://EXAMPLE.org:443/list.txt '),'https://example.org/list.txt');
  for(const u of ['http://example.org/f','https://user@example.org/f','https://127.0.0.1/f','https://example.org:8443/f','https://router.local/f','https://example.org/f#x'])assert.equal(normalizeFilterURL(u),null,u);

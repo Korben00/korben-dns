@@ -906,6 +906,7 @@ pub fn run(
             beat(paths, &mut status);
             match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector) {
                 Ok(child) => {
+                    last_lan_check = Instant::now();
                     engine = Some(child);
                     status.running = true;
                     status.phase = if current.is_some() { "recursive_local_root" } else { "recursive_remote_root" }.into();
@@ -937,6 +938,7 @@ pub fn run(
             beat(paths, &mut status);
             match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector) {
                 Ok(child) => {
+                    last_lan_check = Instant::now();
                     engine = Some(child);
                     start_failures = 0;
                     status.running = true;
@@ -1040,6 +1042,7 @@ pub fn run(
         }
         if let Some((stream, request)) = server.accept()? {
             let reply: Result<Value> = (|| {
+                let attaching = matches!(request, Request::Attach { .. });
                 match request {
                     Request::Inspect => {}
                     Request::Attach { pid, start_enabled } => {
@@ -1056,6 +1059,7 @@ pub fn run(
                                 status.running = false;
                                 status.root_in_use = false;
                                 status.phase = "paused".into();
+                                status.message = "DNS paused".into();
                                 if persistent {
                                     let receipt = os::network(paths, "stop")?;
                                     if receipt["dns_kept"] == false {
@@ -1066,9 +1070,9 @@ pub fn run(
                                 next_start = 0;
                                 next_refresh = 0;
                                 status.phase = "starting".into();
+                                status.message = "Starting the local resolver".into();
                             }
                         }
-                        return Ok(json!({"attached":true}));
                     }
                     Request::Shutdown => {
                         if persistent {
@@ -1248,8 +1252,14 @@ pub fn run(
                         }
                     }
                 }
-                inspector.refresh(paths);
-                snapshot(paths, &status, &inspector, engine.as_ref())
+                if status.phase != "starting" {
+                    inspector.refresh(paths);
+                }
+                let mut view = snapshot(paths, &status, &inspector, engine.as_ref())?;
+                if attaching {
+                    view["attached"] = json!(true);
+                }
+                Ok(view)
             })();
             Server::reply(stream, reply);
             if crate::ui_session::exiting() { continue; }
@@ -1434,6 +1444,7 @@ pub fn run(
                 beat(paths, &mut status);
                 match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector) {
                     Ok(child) => {
+                        last_lan_check = Instant::now();
                         recursive_health.engine_changed();
                         engine = Some(child);
                         status.running = true;

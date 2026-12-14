@@ -191,12 +191,14 @@ pub fn call(request: &ipc::Request) -> Result<Value> {
     ipc::client(&hint(&os::owner()?)?, request)
 }
 pub fn info() -> Value {
-    info_with(|| os::network(&paths(), "inspect").unwrap_or_else(|error| json!({"error":error})))
+    info_with(call(&ipc::Request::Inspect), || {
+        os::network(&paths(), "inspect").unwrap_or_else(|error| json!({"error":error}))
+    })
 }
-pub fn ui_info() -> Value {
+pub fn ui_info(response: Result<Value>) -> Value {
     use std::sync::{LazyLock, Mutex};
     static FALLBACK: LazyLock<Mutex<crate::inspection::Inspector>> = LazyLock::new(Default::default);
-    let result = info_with(|| {
+    let result = info_with(response, || {
         let mut inspector = FALLBACK.lock().unwrap_or_else(|error| error.into_inner());
         inspector.refresh(&paths());
         inspector.view()
@@ -206,8 +208,8 @@ pub fn ui_info() -> Value {
     }
     result
 }
-fn info_with(inspect: impl FnOnce() -> Value) -> Value {
-    match call(&ipc::Request::Inspect) {
+fn info_with(response: Result<Value>, inspect: impl FnOnce() -> Value) -> Value {
+    match response {
         Ok(v) => v,
         Err(e) => {
             let settings = public_settings();
@@ -650,16 +652,22 @@ pub fn run() -> Result<()> {
 /// Wake an already installed fixed service. The installer gives only its
 /// owner the start right (SCM/Polkit); configuration remains privileged.
 pub fn attach_ui(pid: u32) -> Result<()> {
-    open_ui(pid, None)
+    open_ui(pid, None).map(|_| ())
 }
-pub fn open_ui(pid: u32, start_enabled: Option<bool>) -> Result<()> {
+pub fn open_ui(pid: u32, start_enabled: Option<bool>) -> Result<Value> {
     let current = os::owner()?;
     if public_settings().is_none_or(|s| s.owner != current) {
         return Err("This resolver belongs to another user".into());
     }
     let hint = hint(&current)?;
-    if hint.is_file() && ipc::client(&hint, &ipc::Request::Attach { pid, start_enabled }).is_ok() {
-        return Ok(());
+    let request = ipc::Request::Attach { pid, start_enabled };
+    let deadline = Instant::now() + Duration::from_secs(40);
+    if hint.is_file() {
+        match ipc::client(&hint, &request) {
+            Ok(view) => return Ok(view),
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => {}
+        }
     }
     #[cfg(windows)]
     let mut command = {
@@ -675,10 +683,9 @@ pub fn open_ui(pid: u32, start_enabled: Option<bool>) -> Result<()> {
     };
     os::hide_console(&mut command);
     let _ = command.output().map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(40);
     while Instant::now() < deadline {
-        if ipc::client(&hint, &ipc::Request::Attach { pid, start_enabled }).is_ok() {
-            return Ok(());
+        if let Ok(view) = ipc::client(&hint, &request) {
+            return Ok(view);
         }
         std::thread::sleep(Duration::from_millis(100));
     }

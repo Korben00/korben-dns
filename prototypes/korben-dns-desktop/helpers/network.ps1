@@ -18,6 +18,13 @@ function WriteSnapshot($value) {
     [IO.File]::WriteAllText($temporary, (ConvertTo-Json -InputObject $value -Depth 12), [Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath $temporary -Destination $Snapshot -Force
 }
+function ResetDnsFamily($dns) {
+    $protocol = if ([int]$dns.AddressFamily -eq 2) { 'ipv4' } else { 'ipv6' }
+    $netsh = [IO.Path]::Combine([Environment]::SystemDirectory, 'netsh.exe')
+    $arguments = @('interface', $protocol, 'set', 'dnsservers', "name=$([int]$dns.InterfaceIndex)", 'source=dhcp')
+    $process = Start-Process -FilePath $netsh -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+    if ($process.ExitCode -ne 0) { throw 'Cannot restore automatic DNS for this adapter; retry restoration' }
+}
 function InspectNetwork {
     $lan = @()
     foreach ($adapter in PhysicalAdapters) {
@@ -26,12 +33,12 @@ function InspectNetwork {
         }
     }
     $servers = @()
+    $active = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { $_.ifIndex })
     # Exclude explicitly domain-scoped NRPT rules; VPN general DNS remains visible.
     foreach ($dns in @(Get-DnsClientServerAddress)) {
-        $adapter = Get-NetAdapter -InterfaceIndex $dns.InterfaceIndex -ErrorAction SilentlyContinue
-        if ($null -ne $adapter -and $adapter.Status -eq 'Up') { $servers += @($dns.ServerAddresses) }
+        if ($dns.InterfaceIndex -in $active) { $servers += @($dns.ServerAddresses) }
     }
-    $servers = @($servers | Select-Object -Unique)
+    $servers = @($servers | Where-Object { $_ -notin @('fec0:0:0:ffff::1','fec0:0:0:ffff::2','fec0:0:0:ffff::3') } | Select-Object -Unique)
     $other = @($servers | Where-Object { $_ -notin $LocalServers })
     @{ lan=$lan; route=@{ local_default=($servers.Count -gt 0 -and $other.Count -eq 0); tailscale_override=(@($servers | Where-Object { $_ -in @('100.100.100.100','fd7a:115c:a1e0::53') }).Count -gt 0); default_servers=$servers } }
 }
@@ -92,7 +99,7 @@ function RestoreNetwork {
             $dns = Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex | Where-Object { [int]$_.AddressFamily -eq [int]$record.family } | Select-Object -First 1
             if ($null -eq $dns) { throw 'Cannot read the adapter DNS settings; retry restoration' }
             if (!(SameServers $dns.ServerAddresses $record.applied)) { continue }
-            if ($record.automatic) { Set-DnsClientServerAddress -InputObject $dns -ResetServerAddresses }
+            if ($record.automatic) { ResetDnsFamily $dns }
             else { Set-DnsClientServerAddress -InputObject $dns -ServerAddresses @($record.servers) }
             for ($attempt=0; $attempt -lt 12; $attempt++) {
                 $saved = Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex | Where-Object { [int]$_.AddressFamily -eq [int]$record.family } | Select-Object -First 1

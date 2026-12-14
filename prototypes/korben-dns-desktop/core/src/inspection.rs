@@ -38,6 +38,15 @@ pub(crate) struct Inspector {
     discard: bool,
 }
 
+#[cfg(windows)]
+impl Drop for Inspector {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl Inspector {
     pub fn invalidate(&mut self) {
         self.sample = None;
@@ -118,6 +127,31 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_waits_for_inspection_to_release_the_state_directory() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let mut inspector = Inspector::default();
+        let (release, blocker) = channel();
+        let (stopped, notification) = channel();
+        inspector.poll(|| {
+            move || {
+                blocker.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(Value::Null)
+            }
+        });
+        inspector.invalidate();
+        let shutdown = std::thread::spawn(move || {
+            drop(inspector);
+            stopped.send(()).unwrap();
+        });
+        let early = notification.recv_timeout(Duration::from_millis(100));
+        release.send(()).unwrap();
+        shutdown.join().unwrap();
+        assert_eq!(early, Err(RecvTimeoutError::Timeout));
+        notification.try_recv().unwrap();
     }
 
     #[test]

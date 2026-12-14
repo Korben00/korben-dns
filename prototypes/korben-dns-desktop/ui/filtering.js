@@ -25,8 +25,13 @@ export function normalizeBlockRule(value){
  return validFilterDomain(name)?prefix+normalizeFilterDomain(name)+suffix:null;
 }
 export function normalizeFilterURL(value){
- const text=String(value).trim();if(text.length>2048||/[^\x21-\x7e]/.test(text)||/[\\#@]/.test(text))return null;
- try{const u=new URL(text);if(u.protocol!=='https:'||u.username||u.password||u.hash||u.port||!validFilterDomain(u.hostname)||!text.slice(8).includes('/')||/\.(local|localhost|internal|test|invalid)$/.test(u.hostname))return null;return u.href;}catch{return null;}
+ const text=String(value).trim();
+ if(text.length>2048||/[^\x21-\x7e]/.test(text)||/[\\#]/.test(text)||!/^https:\/\/[^/@?]+\//i.test(text))return null;
+ try{
+  const parsed=new URL(text);
+  if(parsed.protocol!=='https:'||parsed.username||parsed.password||parsed.hash||parsed.port||!validFilterDomain(parsed.hostname)||/\.(local|localhost|internal|test|invalid)$/.test(parsed.hostname))return null;
+  return parsed.href;
+ }catch{return null;}
 }
 export function renderFilters({t,esc,settings,view,button,toggle,section,row,busy,installed,decision,testName,exception,running,blockRule=''}){
  const controls=section(t('filterEnabled'),row(t('filterEnabled'),t('filterScope'),toggle('filter-enable',settings.enabled,t('filterEnabled'),!installed)))+`<p class="caption">${esc(t('filterLimit'))}</p>`;

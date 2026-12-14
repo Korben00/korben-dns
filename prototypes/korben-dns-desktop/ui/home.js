@@ -5,6 +5,10 @@ export const homeStrings = {
  localEngine:['Local resolver','Moteur local'],systemDNS:['System DNS','DNS système'],
  otherDNS:['Other DNS','Autre DNS'],noDNS:['No DNS announced','Aucun DNS annoncé'],
  unverified:['Unverified','Non vérifié'],uncertain:['Status unconfirmed','État à confirmer'],
+ connecting:['Contacting the service…','Connexion au service…'],
+ waitingForService:['Waiting for the local service to respond…','En attente de la réponse du service local…'],
+ engineFailed:['DNS startup failed','Échec du démarrage du DNS'],
+ engineFailedHint:['The service responded, but the local resolver could not start. Open Help for diagnostics.','Le service répond, mais le moteur DNS n’a pas pu démarrer. Ouvrez Aide pour obtenir un diagnostic.'],
  staleHint:['Could not verify the latest service information. Retrying automatically.','Les dernières informations du service n’ont pas pu être vérifiées. Nouvelle tentative automatique.'],
  limited:['Limited check','Contrôle limité'],limitedHint:['Your rules restrict the test domains. The resolver still honors your rules.','Vos règles limitent les domaines de contrôle. Elles restent respectées.'],
  stoppingHint:['Waiting for confirmation that the resolver has stopped.','En attente de la confirmation de l’arrêt du moteur.'],
@@ -64,17 +68,20 @@ export function connectionReport(reply,translate,language) {
  return {ok:valid&&system===true,text:`korben.info · ${answer}${timing}\n${route}`};
 }
 
-function resolverState(snapshot,pending,pollError,translate) {
+function resolverState(snapshot,pending,pollError,slowPoll,translate) {
  const {status,installed,preferences,network}=snapshot;
  const active=status?.running===true,health=status?.health,relay=activeRelay(status,translate);
  const message=(title,hint,tone='warning')=>({title:translate(title),hint:translate(hint),tone});
  if(pending)return pending.enabled?message('starting','pending','working'):message('stopping','stoppingHint','working');
  if(pollError)return message('uncertain','staleHint');
- if(!installed)return message('off','setupHint','quiet');
  if(status?.phase==='starting')return message('starting','pending','working');
+ if(slowPoll)return message(status?'uncertain':'connecting','waitingForService','working');
+ if(!installed)return message('off','setupHint','quiet');
  if(status?.clock_wrong&&preferences?.enabled)return message('clockWrong','clockHint','failure');
- if(!status||['unavailable','error'].includes(status.phase))return !active&&network?.route?.local_default?
-  message('deadLocal','deadLocalHint','failure'):message('unavailable','recover','failure');
+ if(!status||['unavailable','error'].includes(status.phase)){
+  if(!active&&network?.route?.local_default)return message('deadLocal','deadLocalHint','failure');
+  return status?.phase==='error'?message('engineFailed','engineFailedHint','failure'):message('unavailable','recover','failure');
+ }
  if(powerConfirmed(snapshot,false))return message('off',network?.route?.local_default?'paused':'pausedNetwork','quiet');
  if(!powerConfirmed(snapshot,true))return message('uncertain','checkingHint');
  if(health?.state==='offline')return message('offline','offlineHint');
@@ -115,10 +122,10 @@ function filterSummary(snapshot,translate,language) {
  return filtering.rules===1?translate('oneRule'):`${filtering.rules.toLocaleString(language)} ${translate('rulesCount')}`;
 }
 
-export function renderHome({snapshot,pending,busy,editable,pollError,error,testResult,lang,t,esc,toggle}) {
+export function renderHome({snapshot,pending,busy,editable,slowPoll=false,pollError,error,testResult,lang,t,esc,toggle}) {
  const {status,preferences}=snapshot;
- const active=status?.running===true,waiting=!!pending||(!pollError&&status?.phase==='starting');
- const state=resolverState(snapshot,pending,pollError,t);
+ const active=status?.running===true,waiting=!!pending||(!pollError&&(slowPoll||status?.phase==='starting'));
+ const state=resolverState(snapshot,pending,pollError,slowPoll,t);
  const uncertain=waiting||!!pollError;
  const locked=busy||uncertain||snapshot.installed&&snapshot.owner_matches===false;
  const sharing=preferences?.share_lan===true;
@@ -133,11 +140,11 @@ export function renderHome({snapshot,pending,busy,editable,pollError,error,testR
   </header>
   <section class="overview ${state.tone}" aria-label="${esc(t('localEngine'))}">
    <div class="engine"><div><p class="engine-label">${esc(t('localEngine'))}</p><h2 role="status">${esc(state.title)}</h2></div>
-    <button id="power" class="power ${waiting?'pending':active&&!pollError?'on':''}" role="switch" aria-checked="${active&&!pollError}" aria-busy="${waiting}" aria-label="${esc(t(pollError?'uncertain':active?'disable':'enable'))}" ${locked?'disabled':''}>
+    <button id="power" class="power ${waiting?'pending':active&&!uncertain?'on':''}" role="switch" aria-checked="${active&&!uncertain}" aria-busy="${waiting}" aria-label="${esc(uncertain?state.title:t(active?'disable':'enable'))}" ${locked?'disabled':''}>
      <span class="knob">${waiting?'<span class="spinner"></span>':icon('<path d="M18.36 5.64a9 9 0 1 1-12.72 0M12 3v9"/>')}</span>
     </button>
    </div><p class="explanation">${esc(state.hint)}</p>
-   ${!pending&&!pollError&&preferences?.enabled&&(status?.clock_wrong||waiting)?`<button id="power-off" class="danger" ${busy?'disabled':''}>${esc(t('disable'))}</button>`:''}
+   ${!pending&&!pollError&&!slowPoll&&preferences?.enabled&&(status?.clock_wrong||waiting)?`<button id="power-off" class="danger" ${busy?'disabled':''}>${esc(t('disable'))}</button>`:''}
    ${state.tone==='failure'?`<button class="help-link" data-page="help">${esc(t('help'))} →</button>`:''}
   </section>
   <section class="card">

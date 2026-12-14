@@ -17,31 +17,39 @@ pub fn hide_console(command: &mut Command) {
     }
 }
 #[cfg(windows)]
-fn elevated_temp_dir(windows_dir: &Path, state: &Path) -> PathBuf {
-    if windows::is_trusted_state_dir(state) {
-        state.to_path_buf()
+fn elevated_process(command: &mut Command, paths: &Paths) {
+    let system = windows::system_dir();
+    let directory = system.parent().unwrap_or_else(|| Path::new(r"C:\Windows"));
+    let drive = match directory.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => prefix.as_os_str(),
+        _ => std::ffi::OsStr::new("C:"),
+    };
+    let data = windows::machine_folder(true);
+    let temp = if windows::is_trusted_state_dir(&paths.state) {
+        if command.get_program() == powershell().as_os_str() {
+            command.current_dir(&paths.state);
+        }
+        paths.state.clone()
     } else {
-        windows_dir.join("Temp")
-    }
+        directory.join("Temp")
+    };
+    command
+        .env_clear()
+        .env("SystemDrive", drive)
+        .env("ProgramData", &data)
+        .env("ALLUSERSPROFILE", &data)
+        .env("SystemRoot", directory)
+        .env("WINDIR", directory)
+        .env("PATH", &system)
+        .env("PSModulePath", system.join("WindowsPowerShell/v1.0/Modules"))
+        .env("TEMP", &temp)
+        .env("TMP", &temp);
 }
 pub fn trusted_process(command: &mut Command, paths: &Paths) {
+    command.current_dir(&paths.project);
     #[cfg(windows)]
     if privileged() {
-        let system = windows::system_dir();
-        if let Some(directory) = system.parent() {
-            let temp = elevated_temp_dir(directory, &paths.state);
-            command
-                .env_clear()
-                .env("SystemRoot", directory)
-                .env("WINDIR", directory)
-                .env("PATH", &system)
-                .env(
-                    "PSModulePath",
-                    system.join("WindowsPowerShell/v1.0/Modules"),
-                )
-                .env("TEMP", &temp)
-                .env("TMP", &temp);
-        }
+        elevated_process(command, paths);
     }
     if Path::new(command.get_program()).starts_with(&paths.project) {
         // Static private OpenSSL must not auto-load configuration/providers
@@ -57,7 +65,6 @@ pub fn trusted_process(command: &mut Command, paths: &Paths) {
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("LD_AUDIT");
     }
-    command.current_dir(&paths.project);
 }
 pub fn owner() -> Result<String> {
     #[cfg(unix)]
@@ -129,24 +136,6 @@ pub fn network(paths: &Paths, action: &str) -> Result<Value> {
     let mut command;
     if cfg!(windows) {
         command = Command::new(powershell());
-        #[cfg(windows)]
-        if privileged() {
-            let system = windows::system_dir();
-            let windows_dir = system.parent().ok_or("Windows system directory missing")?;
-            let temp = elevated_temp_dir(windows_dir, &paths.state);
-            command
-                .env_clear()
-                .env("SystemRoot", windows_dir)
-                .env("WINDIR", windows_dir)
-                .env("PATH", &system)
-                .env(
-                    "PSModulePath",
-                    system.join("WindowsPowerShell/v1.0/Modules"),
-                )
-                .env("TEMP", &temp)
-                .env("TMP", &temp)
-                .current_dir(&paths.project);
-        }
         command
             .args([
                 "-NoLogo",
@@ -620,6 +609,29 @@ pub mod windows;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn elevated_helpers_resolve_windows_cache_paths_outside_the_payload() {
+        let paths = crate::service::paths();
+        let mut command = Command::new(powershell());
+        command.current_dir(&paths.project);
+        elevated_process(&mut command, &paths);
+        let variable = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))
+                .and_then(|(_, value)| value)
+                .unwrap()
+        };
+        let drive = variable("SystemDrive");
+        assert!(!Path::new(drive).has_root());
+        assert_eq!(windows::system_dir().components().next().unwrap().as_os_str(), drive);
+        assert_eq!(variable("ProgramData"), windows::machine_folder(true).as_os_str());
+        assert_eq!(variable("ALLUSERSPROFILE"), variable("ProgramData"));
+        if windows::is_trusted_state_dir(&paths.state) {
+            assert_eq!(command.get_current_dir(), Some(paths.state.as_path()));
+        }
+    }
     #[test]
     fn pkexec_reaches_only_the_interface_operations_for_its_own_account() {
         assert!(elevated_request_allowed(

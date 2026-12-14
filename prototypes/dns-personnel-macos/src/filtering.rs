@@ -77,12 +77,15 @@ pub fn url(value: &str) -> Result<(String, String)> {
     if value.len() > 2048
         || !value.is_ascii()
         || value.bytes().any(|b| b <= 32 || b >= 127)
-        || value.contains(['\\', '#', '@'])
+        || value.contains(['\\', '#'])
     {
         return Err("FILTER_URL".into());
     }
     let tail = value.strip_prefix("https://").ok_or("FILTER_URL")?;
     let (host, path) = tail.split_once('/').ok_or("FILTER_URL")?;
+    if host.contains('@') {
+        return Err("FILTER_URL".into());
+    }
     let host = host.strip_suffix(":443").unwrap_or(host);
     let host = domain(host)?;
     if host.ends_with(".localhost")
@@ -1320,6 +1323,17 @@ mod tests {
         assert!(r[0].subtree);
         assert!(r[1].allow);
         assert!(!r[2].subtree);
+    }
+    #[test]
+    fn subscription_urls_preserve_cdn_versions_without_accepting_credentials() {
+        let address = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt";
+        let (normalized, host) = url(address).unwrap();
+        assert_eq!(normalized, address);
+        assert_eq!(host, "cdn.jsdelivr.net");
+        for prefix in ["@", "reader@", "reader:password@"] {
+            let invalid = address.replace("://", &format!("://{prefix}"));
+            assert_eq!(url(&invalid).unwrap_err(), "FILTER_URL");
+        }
     }
     #[test]
     fn hostile_urls_and_rules_never_become_directives_or_internal_requests() {

@@ -868,6 +868,9 @@ final class SnapshotFixture: @unchecked Sendable {
         tests.append("Wake while paused, including a pause during debounce, never starts DNS")
         let oldFilters = try JSONDecoder().decode(DNSFilterSettings.self, from: Data("{\"enabled\":true,\"sources\":[],\"allow\":[\"ok.example.org\"]}".utf8))
         try require(oldFilters.block.isEmpty && oldFilters.enabled && oldFilters.allow == ["ok.example.org"], "Old filtering preferences did not migrate")
+        let cdnList = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt"
+        try require(DNSFilterInput.url(cdnList) == cdnList, "The HaGeZi CDN version was lost")
+        try require(DNSFilterInput.url("https://reader@cdn.jsdelivr.net/list@latest.txt") == nil, "List credentials accepted")
         for (input, expected) in [(" Ads.Example.ORG. ", "ads.example.org"), ("|ADS.example.org|", "ads.example.org"), ("*.Example.ORG.", "*.example.org"), ("||Example.ORG.^", "||example.org^")] {
             try require(DNSFilterInput.blockRule(input) == expected, "Block rule normalization differs from the engine: \(input)")
         }
