@@ -1648,6 +1648,31 @@ fn query_iphlp_table(mut fetch: impl FnMut(*mut c_void, *mut u32) -> u32) -> Opt
     None
 }
 
+pub fn dns_listener(port: u16, engine: u32, tcp: bool) -> Option<crate::startup_diagnostics::Listener> {
+    use crate::startup_diagnostics::Listener;
+    use std::mem::{offset_of, size_of};
+    let (table, size, address, pid) = if tcp {
+        (query_iphlp_table(|ptr, len| unsafe { GetExtendedTcpTable(ptr, len, 0, 2, 3, 0) })?,
+         size_of::<TcpRow>(), offset_of!(TcpRow, local_addr), offset_of!(TcpRow, pid))
+    } else {
+        (query_iphlp_table(|ptr, len| unsafe { GetExtendedUdpTable(ptr, len, 0, 2, 1, 0) })?,
+         size_of::<UdpRow>(), offset_of!(UdpRow, local_addr), offset_of!(UdpRow, pid))
+    };
+    let count = u32::from_ne_bytes(table.get(..4)?.try_into().ok()?) as usize;
+    let rows = table.get(4..)?.get(..count.checked_mul(size)?)?;
+    let mut listener = Listener::Missing;
+    for row in rows.chunks_exact(size) {
+        let ip = std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&row[address..address + 4]).ok()?);
+        let local_port = u16::from_be_bytes([row[address + 4], row[address + 5]]);
+        if !crate::wfp::conflicts_with_local_dns(ip.into(), local_port, port) { continue; }
+        let owner = u32::from_ne_bytes(row[pid..pid + 4].try_into().ok()?);
+        let current = if owner == engine { Listener::Engine } else { Listener::Other };
+        if listener != Listener::Missing && listener != current { return Some(Listener::Mixed); }
+        listener = current;
+    }
+    Some(listener)
+}
+
 fn process_image(pid: u32) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     unsafe {
@@ -1679,6 +1704,184 @@ fn image_matches(actual: Option<&Path>, expected: &Path) -> bool {
     normalize(actual) == normalize(expected)
 }
 
+fn service_display_name(pid: u32) -> Option<String> {
+    use std::os::windows::ffi::OsStringExt;
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ENUMERATE_SERVICE);
+        if scm.is_null() {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        let mut count: u32 = 0;
+        let mut resume: u32 = 0;
+        let _ = EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_ACTIVE,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+            &mut count,
+            &mut resume,
+            std::ptr::null(),
+        );
+        if needed == 0 || needed > 4 * 1024 * 1024 {
+            CloseServiceHandle(scm);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize + 4096];
+        let mut returned: u32 = 0;
+        let mut resume2: u32 = 0;
+        let ok = EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_ACTIVE,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut needed,
+            &mut returned,
+            &mut resume2,
+            std::ptr::null(),
+        );
+        let mut found = None;
+        if ok != 0 && returned > 0 {
+            let entries = buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>();
+            for i in 0..returned as usize {
+                let entry = std::ptr::read_unaligned(entries.add(i));
+                if entry.ServiceStatusProcess.dwProcessId != pid {
+                    continue;
+                }
+                let ptr = if !entry.lpDisplayName.is_null() {
+                    entry.lpDisplayName
+                } else {
+                    entry.lpServiceName
+                };
+                if ptr.is_null() {
+                    continue;
+                }
+                let mut len = 0usize;
+                while len < 256 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let name = std::ffi::OsString::from_wide(std::slice::from_raw_parts(ptr, len))
+                    .to_string_lossy()
+                    .into_owned();
+                if let Some(clean) = crate::os::sanitize_program_name(&name) {
+                    found = Some(clean);
+                    break;
+                }
+            }
+        }
+        CloseServiceHandle(scm);
+        found
+    }
+}
+
+fn friendly_program_name(pid: u32, image: Option<&Path>) -> Option<String> {
+    if let Some(service) = service_display_name(pid) {
+        return Some(service);
+    }
+    let stem = image.and_then(|p| p.file_stem())?.to_string_lossy();
+    crate::os::sanitize_program_name(&stem)
+}
+
+/// Looks up the friendly program or service name listening on a specific
+/// address and port (such as `127.0.0.2:53` or `127.0.2.2:53`).
+pub fn dns_program_on_address(target: std::net::IpAddr, port: u16) -> Option<String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const UDP_TABLE_OWNER_PID: i32 = 1;
+    const TCP_TABLE_OWNER_PID_LISTENER: i32 = 3;
+    let target = target.to_canonical();
+    let matches_target = |ip: IpAddr, local_port: u16| -> bool {
+        local_port == port && (ip.to_canonical() == target || ip.is_unspecified())
+    };
+    let resolve = |pid: u32| -> Option<String> {
+        let image = process_image(pid);
+        friendly_program_name(pid, image.as_deref())
+    };
+
+    if let Some(buf) = query_iphlp_table(|ptr, len| unsafe {
+        GetExtendedUdpTable(ptr, len, 0, AF_INET, UDP_TABLE_OWNER_PID, 0)
+    }) {
+        let count = u32::from_ne_bytes(buf[..4].try_into().unwrap_or([0; 4])) as usize;
+        if 4 + count * std::mem::size_of::<UdpRow>() <= buf.len() {
+            let rows = unsafe { buf.as_ptr().add(4).cast::<UdpRow>() };
+            for i in 0..count {
+                let row = unsafe { std::ptr::read_unaligned(rows.add(i)) };
+                let ip = IpAddr::V4(Ipv4Addr::from(row.local_addr.to_ne_bytes()));
+                let local_port = u16::from_be(row.local_port as u16);
+                if matches_target(ip, local_port) {
+                    if let Some(name) = resolve(row.pid) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(buf) = query_iphlp_table(|ptr, len| unsafe {
+        GetExtendedTcpTable(ptr, len, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+    }) {
+        let count = u32::from_ne_bytes(buf[..4].try_into().unwrap_or([0; 4])) as usize;
+        if 4 + count * std::mem::size_of::<TcpRow>() <= buf.len() {
+            let rows = unsafe { buf.as_ptr().add(4).cast::<TcpRow>() };
+            for i in 0..count {
+                let row = unsafe { std::ptr::read_unaligned(rows.add(i)) };
+                let ip = IpAddr::V4(Ipv4Addr::from(row.local_addr.to_ne_bytes()));
+                let local_port = u16::from_be(row.local_port as u16);
+                if matches_target(ip, local_port) {
+                    if let Some(name) = resolve(row.pid) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(buf) = query_iphlp_table(|ptr, len| unsafe {
+        GetExtendedUdpTable(ptr, len, 0, AF_INET6, UDP_TABLE_OWNER_PID, 0)
+    }) {
+        let count = u32::from_ne_bytes(buf[..4].try_into().unwrap_or([0; 4])) as usize;
+        if 4 + count * std::mem::size_of::<Udp6Row>() <= buf.len() {
+            let rows = unsafe { buf.as_ptr().add(4).cast::<Udp6Row>() };
+            for i in 0..count {
+                let row = unsafe { std::ptr::read_unaligned(rows.add(i)) };
+                let ip = IpAddr::V6(Ipv6Addr::from(row.local_addr));
+                let local_port = u16::from_be(row.local_port as u16);
+                if matches_target(ip, local_port) {
+                    if let Some(name) = resolve(row.pid) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(buf) = query_iphlp_table(|ptr, len| unsafe {
+        GetExtendedTcpTable(ptr, len, 0, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0)
+    }) {
+        let count = u32::from_ne_bytes(buf[..4].try_into().unwrap_or([0; 4])) as usize;
+        if 4 + count * std::mem::size_of::<Tcp6Row>() <= buf.len() {
+            let rows = unsafe { buf.as_ptr().add(4).cast::<Tcp6Row>() };
+            for i in 0..count {
+                let row = unsafe { std::ptr::read_unaligned(rows.add(i)) };
+                let ip = IpAddr::V6(Ipv6Addr::from(row.local_addr));
+                let local_port = u16::from_be(row.local_port as u16);
+                if matches_target(ip, local_port) {
+                    if let Some(name) = resolve(row.pid) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Verifies that no foreign process occupies local port 53 (or `port`) on
 /// UDP or TCP, IPv4 or IPv6, including wildcard listeners `0.0.0.0:53` and
 /// `[::]:53` as well as `127.0.0.1:53`, `[::1]:53` and `[::ffff:127.0.0.1]:53`.
@@ -1699,12 +1902,11 @@ pub fn ensure_port_free(port: u16, expected_image: &Path) -> Result<()> {
         if image_matches(image.as_deref(), expected_image) && owner_ok {
             return Ok(());
         }
-        let image_text = image
-            .as_ref()
-            .map(|p| p.display().to_string())
+        let program_text = friendly_program_name(pid, image.as_deref())
+            .or_else(|| image.as_ref().map(|p| p.display().to_string()))
             .unwrap_or_else(|| "unknown".into());
         Err(format!(
-            "Port {port} is already occupied on {proto} {addr}:{port} by PID {pid} ({image_text})"
+            "Port {port} is already occupied on {proto} {addr}:{port} by PID {pid} ({program_text})"
         ))
     };
 

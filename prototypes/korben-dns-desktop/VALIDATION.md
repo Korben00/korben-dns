@@ -1,5 +1,57 @@
 # KORBEN DNS — validation
 
+## Sortie multi-OS 0.8.29 — macOS build 47, Windows x64 et Linux x86-64/ARM64
+
+Cette version aligne le cycle de vie, la gestion du port DNS 53 et l’interface
+bilingue français/anglais sur les trois systèmes :
+
+- **Restauration automatique des DNS à la désactivation et à la fermeture (`Quitter`)**
+  sur macOS, Windows et Linux, sans boîte de dialogue de choix supplémentaire.
+  L’affichage du **DNS actuel** (`Current DNS`) reflète désormais les adresses
+  réellement configurées sur la machine.
+- **Refus de démarrage sans modifier les DNS du système si le port 53 est
+  indisponible** : occupation locale du port 53, blocage local `10013` / filtre
+  tiers ou blocage du port 53 par le FAI / réseau. Sous Windows, le contrôleur
+  interroge la table WFP en lecture seule (`FwpmFilterEnum0` /
+  `FwpmProviderGetByKey0`) pour nommer localement le filtre ou programme
+  responsable (en donnant priorité aux filtres `BLOCK` explicites sur le port 53
+  ou DNS avant les filtres sortants génériques) sans jamais contourner le pare-feu
+  d’un VPN ni exporter ce nom dans le diagnostic JSON.
+- **Compatibilité Linux hybride** : lorsque `NetworkManager` tourne mais laisse
+  les interfaces physiques en état `unmanaged` (Ubuntu 24.04 avec `netplan` /
+  `systemd-networkd`), `helpers/network.py` bascule automatiquement vers
+  `systemd-resolved`.
+- **Interface épurée et bilingue FR/EN** : les réglages de relais HTTPS restent
+  masqués tant qu’aucun relais officiel n’est disponible.
+
+### Vérifications réalisées pour 0.8.29
+
+- **Tests automatisés** : 238 tests Rust macOS (1 ignoré : pilote réseau de
+  laboratoire), 166 tests unitaires Rust `korben-dns-core` + 1 test IPC
+  `slow_inspection` (1 ignoré), compilation croisée `x86_64-pc-windows-gnu` sans
+  avertissement, 58 tests Swift macOS (`power_integration.py`), 43 tests JS
+  d’interface (dont parcours français et anglais), 26 tests Python réseau
+  (`network_test.py`), 32 tests de signatures, 25 tests de dossiers privés,
+  8 tests de correctifs Unbound, tests Go `relay-bridge` et `check-source.py`
+  (0 anomalie).
+- **VM Windows 11 réelle** : reproduction d’un filtre noyau WFP dynamique
+  bloquant le port 53 (modèle *NordVPN DNS Leak Protection* sur
+  `FWPM_LAYER_ALE_AUTH_CONNECT_V4` avec `IP_REMOTE_PORT=53`, provoquant un vrai
+  `os error 10013`) ; le service 0.8.28+ refuse le démarrage sans modifier les
+  DNS Ethernet (`172.16.214.2`), renvoie `conflict_program="NordVPN DNS Leak
+  Protection"` ; après retrait du filtre WFP, le démarrage récursif valide la
+  racine locale, résout `korben.info` sur `127.0.0.1` et rétablit `172.16.214.2`
+  à l’arrêt. Les 14 tests PowerShell `network_windows_test.ps1` passent.
+- **VM Ubuntu 24.04 réelle** : installation du `.deb`, lancement de la véritable
+  interface sous `Xvfb`, activation sur `127.0.0.1`/`::1`, `apt update` fonctionnel,
+  fermeture avec rétablissement automatique des DNS initiaux et `apt update`
+  fonctionnel, puis refus propre avec identification du processus lorsqu’un autre
+  programme écoute sur le port 53.
+- **Limites conservées** : l’installeur Windows reste non signé ; la distribution
+  macOS est signée Developer ID et soumise à la notarisation Apple (voir le
+  justificatif `.verification.json`). Ces validations ne remplacent pas un audit
+  de sécurité indépendant des changements postérieurs à la 0.5.1.
+
 ## Refus réseau et mesures incomplètes 0.8.11 — macOS build 33
 
 Un moteur local et une racine en cache peuvent rester disponibles alors que

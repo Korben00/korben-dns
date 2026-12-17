@@ -1,4 +1,10 @@
-# KORBEN DNS — macOS 0.8.22
+# KORBEN DNS — macOS 0.8.29
+
+La 0.8.29 (build 47) aligne la version macOS avec la sortie multi-OS Windows et
+Linux, masque dans l’interface les réglages de relais HTTPS tant qu’aucun relais
+officiel n’est déployé, et précise dans les guides FR/EN les limites liées au
+port DNS 53 (autre logiciel DNS, VPN, pare-feu ou réseau bloquant le port 53).
+La localisation complète français/anglais est vérifiée sur l’ensemble des vues.
 
 La 0.8.12 (build 34) ajoute un secours DNS over TLS facultatif lorsque le réseau
 refuse la résolution directe. Le menu distingue la résolution souveraine,
@@ -145,9 +151,9 @@ Une notification de réveil ne réactive jamais un DNS volontairement en pause.
 Les connexions sortantes et les échecs temporaires en mémoire sont recréés ;
 la première résolution après cette reprise peut donc être plus lente.
 
-Ouvrir le paquet de la version souhaitée, puis glisser **KORBEN DNS.app** vers Applications et ouvrir cette copie. La 0.8.22 demande la mise à jour du service pour installer son moteur. Les préférences sont conservées ; le DNS système n’exige aucun certificat. L’identifiant du paquet et les chemins internes restent inchangés.
+Ouvrir le paquet de la version souhaitée, puis glisser **KORBEN DNS.app** vers Applications et ouvrir cette copie. La 0.8.29 demande la mise à jour du service pour installer son moteur. Les préférences sont conservées ; le DNS système n’exige aucun certificat. L’identifiant du paquet et les chemins internes restent inchangés.
 
-## Version commune — 0.8.22
+## Version commune — 0.8.29
 
 La version produit est commune à macOS, Windows et Linux. Elle est définie dans
 `../korben-dns-version.json` ; le build refuse les manifestes ou lockfiles divergents.
@@ -156,7 +162,7 @@ Pour la prochaine version, modifier ce fichier puis exécuter
 contrôle la cohérence sans écrire. Mettre aussi à jour les guides de distribution
 avant de créer l’image : leur version est vérifiée par le script de packaging.
 
-L’app et son contrôleur partagent la version 0.8.22 (build 46), en
+L’app et son contrôleur partagent la version 0.8.29 (build 47), en
 conservant les correctifs de l’audit 0.5.1. Le filtrage facultatif, partagé avec
 Windows et Linux, est décrit dans [FILTERING.md](../korben-dns-desktop/FILTERING.md).
 Les blocages personnels ont été introduits en 0.8.0 ; le cycle de vie et les choix de démarrage de 0.7.0 sont conservés. Ces changements ne sont pas couverts par l’audit 0.5.1 ; voir [VALIDATION.md](../korben-dns-desktop/VALIDATION.md).
@@ -300,7 +306,7 @@ Le bootstrap n’accepte que les archives d’Unbound et de ldns épinglées par
 
 La construction copie les outils DNS liés statiquement, le contrôleur, l’auxiliaire réseau, leurs licences et inventaires. Les téléchargements de construction utilisent le réseau de la machine, distinct du chemin de résolution de l’app. Le contrôleur est construit à partir de Cargo.lock.
 
-`scripts/disk_image.py 'dist/KORBEN DNS.app' dist/KORBEN-DNS-0.8.22-macOS-arm64.dmg` crée une image HFS+ compressée en lecture seule, vérifie son checksum, la monte et compare tous les fichiers et permissions. Il lance ensuite l’interface depuis cette image, puis depuis une copie simulant l’installation. Chaque lancement doit produire un reçu `applicationDidFinishLaunching` avec le bon chemin, PID et numéro de version ; seuls ces processus de test sont ensuite fermés. L’image est aussi mise dans un ZIP de transport contenant seulement le `.dmg` et les instructions. Le guide provient de `INSTALLATION.txt`, avec contrôle de version pour éviter une ancienne procédure. Cela évite d’extraire ou synchroniser l’arborescence `.app` fichier par fichier. Le test ne déclenche aucune activation DNS et ne remplace ni la notarisation ni un essai sur le Mac cible. `package.py` reste disponible pour comparer un ancien ZIP contenant directement une app.
+`scripts/disk_image.py 'dist/KORBEN DNS.app' dist/KORBEN-DNS-0.8.29-macOS-arm64.dmg` crée une image HFS+ compressée en lecture seule, vérifie son checksum, la monte et compare tous les fichiers et permissions. Il lance ensuite l’interface depuis cette image, puis depuis une copie simulant l’installation. Chaque lancement doit produire un reçu `applicationDidFinishLaunching` avec le bon chemin, PID et numéro de version ; seuls ces processus de test sont ensuite fermés. L’image est aussi mise dans un ZIP de transport contenant seulement le `.dmg` et les instructions. Le guide provient de `INSTALLATION.txt`, avec contrôle de version pour éviter une ancienne procédure. Cela évite d’extraire ou synchroniser l’arborescence `.app` fichier par fichier. Le test ne déclenche aucune activation DNS et ne remplace ni la notarisation ni un essai sur le Mac cible. `package.py` reste disponible pour comparer un ancien ZIP contenant directement une app.
 
 ### Notarisation pour distribution directe
 

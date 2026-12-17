@@ -66,6 +66,7 @@ pub struct Capability {
 
 #[derive(Debug, Serialize)]
 pub struct Report {
+    pub authority_access_denied_10013: usize,
     pub checked_at: u64,
     pub elapsed_ms: u64,
     pub probe_budget_ms: u64,
@@ -302,7 +303,9 @@ fn summarize(probes: Vec<Probe>, skipped: Vec<&'static str>, elapsed: Duration) 
             && cd.is_some_and(|p| p.error.is_none() && p.rcode == Some(0)
                 && p.truncated == Some(false) && p.answer_types.contains(&6))
     }).collect();
-    Report { checked_at: crate::now(), elapsed_ms: millis(elapsed), probe_budget_ms: millis(BUDGET),
+    let authority_access_denied_10013 = probes.iter().filter(|probe| probe.scope == "authoritative"
+        && probe.error.as_deref() == Some(ACCESS_DENIED_10013)).count();
+    Report { authority_access_denied_10013, checked_at: crate::now(), elapsed_ms: millis(elapsed), probe_budget_ms: millis(BUDGET),
         direct_answers_dnssec_validated: false, capabilities, local_validation_difference,
         local_policy_skipped: skipped, probes }
 }
@@ -372,7 +375,15 @@ fn remaining(deadline: Instant) -> Result<Duration> {
         .ok_or_else(|| "diagnostic deadline exceeded".into())
 }
 
+const ACCESS_DENIED_10013: &str = "diagnostic socket access denied (os error 10013)";
+
 fn network_error(error: std::io::Error) -> String {
+    if error.raw_os_error() == Some(10013) {
+        return ACCESS_DENIED_10013.into();
+    }
+    if error.raw_os_error() == Some(10049) {
+        return "diagnostic network unreachable".into();
+    }
     // Only classify known route/refusal failures at an already-created socket.
     // In particular EAGAIN/resource errors at connect/bind are not timeouts.
     match error.kind() {
@@ -695,11 +706,30 @@ mod tests {
         for peer in peers { peer.join().unwrap(); }
     }
     #[test]
+    fn outbound_denials_exclude_local_probes_and_timeouts() {
+        let mut probes: Vec<_> = authoritative_specs().iter().map(empty_probe).collect();
+        for probe in &mut probes {
+            probe.error = Some(match (probe.family, probe.transport) {
+                ("ipv4", "tcp") => network_error(std::io::Error::from_raw_os_error(10013)),
+                ("ipv4", "udp") => "diagnostic UDP timeout".into(),
+                _ => "diagnostic network unreachable".into(),
+            });
+        }
+        let mut local = probes[0].clone();
+        local.scope = "local";
+        local.error = Some(ACCESS_DENIED_10013.into());
+        probes.push(local);
+        let report = summarize(probes, vec![], BUDGET);
+        assert_eq!(report.authority_access_denied_10013, 4);
+        assert!(report.capabilities.iter().all(|cap| cap.authoritative_replies == 0));
+    }
+    #[test]
     fn only_known_network_errors_are_normalized_and_resource_errors_stay_unknown() {
         for kind in [std::io::ErrorKind::HostUnreachable, std::io::ErrorKind::NetworkUnreachable,
             std::io::ErrorKind::NetworkDown] {
             assert_eq!(network_error(std::io::Error::from(kind)), "diagnostic network unreachable");
         }
+        assert_eq!(network_error(std::io::Error::from_raw_os_error(10049)), "diagnostic network unreachable");
         assert_eq!(network_error(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
             "diagnostic connection refused");
         for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::OutOfMemory,

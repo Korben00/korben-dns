@@ -28,7 +28,7 @@ async function desktop(context){
  context.after(()=>{delete globalThis.window;delete globalThis.document;});
  context.mock.method(globalThis,'setInterval',callback=>{tick=callback;});
  context.mock.method(globalThis,'setTimeout',(callback,delay)=>{timeouts.set(delay,callback);return {callback,delay};});
- context.mock.method(globalThis,'clearTimeout',timer=>{if(timeouts.get(timer.delay)===timer.callback)timeouts.delete(timer.delay);});
+ context.mock.method(globalThis,'clearTimeout',timer=>{if(timer&&timeouts.get(timer.delay)===timer.callback)timeouts.delete(timer.delay);});
  await import(`../ui/app.js?test=${encodeURIComponent(context.name)}`);
  await settle();
  const click=(id,dataset={})=>events.click({target:{closest:()=>({id,dataset})}});
@@ -53,27 +53,27 @@ test('adding a versioned filter preserves the URL, explains invalid links and pr
  assert.ok(submit.disabled);assert.match(hint.textContent,/déjà/);
 });
 
-test('tray and home quit require a choice; cancellation and keeping DNS never invoke restore',async context=>{
+test('tray and home quit restore DNS automatically without a choice dialog',async context=>{
  const ui=await desktop(context);
- await ui.click('quit');assert.ok(ui.dialog.open);
- assert.match(ui.dialog.innerHTML,/Quitter sans modifier les DNS/);
- assert.match(ui.dialog.innerHTML,/Rétablir les DNS du réseau et quitter/);
- ui.elements['#exit-cancel'].onclick();assert.equal(ui.dialog.open,false);
- assert.ok(!ui.requests.includes('quit')&&!ui.requests.includes('restore_network'));
- ui.events['quit-requested']();assert.ok(ui.dialog.open);
- await ui.elements['#exit-keep'].onclick();assert.equal(ui.dialog.open,false);
+ await ui.click('quit');assert.equal(ui.dialog.open,false);
  assert.equal(ui.requests.filter(name=>name==='quit').length,1);
  assert.ok(!ui.requests.includes('restore_network'));
+ ui.events['quit-requested']();await settle();
+ assert.equal(ui.dialog.open,false);
+ assert.equal(ui.requests.filter(name=>name==='quit').length,2);
 });
 
-test('only explicit restoration can quit, and a missing confirmation keeps the dialog open',async context=>{
+test('manual recovery modal requires confirmation and keeps the dialog open on failure',async context=>{
  const ui=await desktop(context),operation=deferred();
- ui.handlers.restore_network=({quitAfter})=>{assert.equal(quitAfter,true);return operation.promise;};
- await ui.click('quit');
+ ui.service.preferences.enabled=false;
+ ui.service.status={phase:'paused',running:false};
+ ui.service.network={route:{local_default:true,default_servers:['127.0.0.1','::1']}};
+ ui.tick();await settle();assert.match(ui.html,/id="restore"/);
+ ui.handlers.restore_network=({quitAfter})=>{assert.equal(quitAfter,false);return operation.promise;};
+ await ui.click('restore');assert.ok(ui.dialog.open);assert.doesNotMatch(ui.dialog.innerHTML,/exit-keep/);
  const submit=ui.elements['#exit-restore'].onclick;
  const pending=submit();await submit();
  assert.equal(ui.requests.filter(name=>name==='restore_network').length,1);
- assert.equal(ui.elements['#exit-keep'].disabled,true);
  operation.resolve({restored:false});await pending;await settle();
  assert.match(ui.elements['#exit-status'].textContent,/ne sont pas confirmés/);
  assert.equal(ui.elements['#exit-restore'].disabled,false);
@@ -81,8 +81,32 @@ test('only explicit restoration can quit, and a missing confirmation keeps the d
  ui.handlers.restore_network=()=>{throw 'RESTORE_FAILED';};
  await submit();await settle();assert.ok(ui.dialog.open);
  assert.match(ui.elements['#exit-status'].textContent,/annulée ou interrompue/);
+ ui.elements['#toast']={classList:{add(){},remove(){}}};
  ui.handlers.restore_network=()=>({restored:true});await submit();
  assert.ok(!ui.dialog.open&&!ui.requests.includes('quit'));
+});
+
+test('current DNS follows real adapter addresses across startup, active and disabled states',async context=>{
+ const ui=await desktop(context);
+ ui.service.preferences.enabled=false;
+ ui.service.status={phase:'starting',running:false};
+ ui.service.network={route:{local_default:false,default_servers:['192.168.1.1']}};
+ ui.tick();await settle();
+ assert.match(ui.html,/DNS actuel<\/span><code>192\.168\.1\.1<\/code>/);
+ assert.doesNotMatch(ui.html,/127\.0\.0\.1/);
+ assert.doesNotMatch(ui.html,/id="restore"/);
+ ui.service.preferences.enabled=true;
+ ui.service.status={phase:'recursive_local_root',running:true,health:{state:'healthy',checked_at:Date.now()/1000}};
+ ui.service.network={route:{local_default:true,default_servers:['127.0.0.1','::1']}};
+ ui.tick();await settle();
+ assert.match(ui.html,/DNS actuel<\/span><code>127\.0\.0\.1 · ::1<\/code>/);
+ ui.service.preferences.enabled=false;
+ ui.service.status={phase:'paused',running:false};
+ ui.service.network={route:{local_default:false,default_servers:['192.168.1.1']}};
+ ui.tick();await settle();
+ assert.match(ui.html,/DNS actuel<\/span><code>192\.168\.1\.1<\/code>/);
+ assert.doesNotMatch(ui.html,/127\.0\.0\.1/);
+ assert.doesNotMatch(ui.html,/id="restore"/);
 });
 
 test('pause offers recovery without quitting and another owner cannot restore',async context=>{
@@ -179,6 +203,45 @@ test('a real engine failure ends activation immediately and is not an IPC outage
  assert.doesNotMatch(ui.html,/<startup>/);
 });
 
+test('a local TCP denial is distinct from a later control timeout and names conflicting software',async context=>{
+ const ui=await desktop(context);
+ ui.service.network.route.local_default=false;
+ ui.service.status={phase:'error',running:false,conflict_program:'AdGuardSvc',conflict_dns:'127.0.0.2'};
+ ui.service.startup_diagnostics={last_engine_failure:{code:'local_dns_blocked',trace:{local_canary_tcp:'access_denied',tcp_io:'connect',tcp_listener:'engine',third_party_loopback_dns:true}}};
+ ui.tick();await settle();
+ assert.match(ui.html,/Un autre programme gère déjà vos DNS/);
+ assert.match(ui.html,/AdGuardSvc.*127\.0\.0\.2/);
+ ui.service.status={phase:'error',running:false};
+ ui.service.startup_diagnostics={last_engine_failure:{code:'port_53_blocked'}};
+ ui.tick();await settle();
+ assert.match(ui.html,/Port DNS 53 inaccessible/);
+ assert.match(ui.html,/fournisseur d’accès Internet.*port DNS 53/);
+ ui.service.status.phase='unavailable';
+ ui.service.startup_diagnostics.service_error='control_timeout';
+ ui.tick();await settle();
+ assert.match(ui.html,/Délai de réponse du service dépassé/);
+ assert.doesNotMatch(ui.html,/Un autre programme gère déjà vos DNS/);
+});
+
+test('a local port conflict names the owning program and stays distinct from outbound denials',async context=>{
+ const ui=await desktop(context);
+ ui.service.network.route.local_default=false;
+ ui.service.status={phase:'error',running:false,conflict_program:'dnsmasq'};
+ ui.service.startup_diagnostics={last_engine_failure:{code:'local_port_53_in_use'}};
+ ui.tick();await settle();
+ assert.match(ui.html,/Port DNS 53 déjà utilisé/);
+ assert.match(ui.html,/dnsmasq/);
+ await ui.click('',{page:'help'});
+ ui.elements['#toast']={classList:{add(){},remove(){}}};
+ ui.handlers.export_diagnostics=()=>({authority_access_denied_10013:4});
+ await ui.click('export');await settle();
+ assert.match(ui.html,/port DNS local 53 était déjà occupé/);
+ assert.match(ui.html,/Windows a refusé.*10013/);
+ ui.handlers.export_diagnostics=()=>({authority_access_denied_10013:0});
+ await ui.click('export');await settle();
+ assert.doesNotMatch(ui.html,/10013/);
+});
+
 test('slow or missing snapshots hide obsolete LAN state and block edits until recovery',async context=>{
  const ui=await desktop(context);
  const read=deferred();ui.handlers.snapshot=()=>read.promise;
@@ -220,4 +283,60 @@ test('an unanswered connection check expires and a late success is discarded',as
  assert.match(ui.html,/délai prévu/);assert.doesNotMatch(ui.html,/id="test"[^>]+disabled/);
  late.resolve({local:{rcode:0,result:'NOERROR',addresses:['192.0.2.1']},system_uses_app:true});await check;
  assert.match(ui.html,/délai prévu/);assert.doesNotMatch(ui.html,/Adresse reçue/);
+});
+
+test('a Windows WFP VPN blocker is named directly in the home refusal message',async context=>{
+ const ui=await desktop(context);
+ ui.service.network.route.local_default=false;
+ ui.service.status={phase:'error',running:false,conflict_program:'NordVPN DNS Leak Protection',conflict_dns:'127.0.0.2'};
+ ui.service.startup_diagnostics={last_engine_failure:{code:'local_dns_blocked'}};
+ ui.tick();await settle();
+ assert.match(ui.html,/Un autre programme gère déjà vos DNS/);
+ assert.match(ui.html,/NordVPN DNS Leak Protection \(sur 127\.0\.0\.2\)/);
+ ui.service.status={phase:'error',running:false,conflict_program:'NordVPN DNS Leak Protection'};
+ ui.tick();await settle();
+ assert.match(ui.html,/NordVPN DNS Leak Protection bloque l’accès au port DNS 53/);
+});
+
+ test('HTTPS relay settings and hints stay hidden until an official relay is available',async context=>{
+ const ui=await desktop(context);
+ ui.service.relay_official_available=false;
+ await ui.click('',{page:'general'});
+ assert.doesNotMatch(ui.html,/Transport DNS|Relais officiel|relay-form/);
+ await ui.click('',{page:'home'});
+ ui.service.network.route.local_default=false;
+ ui.service.status={phase:'error',running:false};
+ ui.service.startup_diagnostics={last_engine_failure:{code:'port_53_blocked'}};
+ ui.tick();await settle();
+ assert.match(ui.html,/Port DNS 53 inaccessible/);
+ assert.doesNotMatch(ui.html,/relais HTTPS/i);
+ ui.service.relay_official_available=true;
+ ui.tick();await settle();
+ await ui.click('',{page:'general'});
+ assert.match(ui.html,/Transport DNS/);
+});
+
+test('English interface renders Current DNS, auto-restore notice, WFP blocker and port 53 refusal cleanly',async context=>{
+ const ui=await desktop(context);
+ ui.service.language='en';
+ ui.service.relay_official_available=false;
+ ui.service.preferences.enabled=false;
+ ui.service.network={route:{local_default:false,default_servers:['192.168.1.1']}};
+ ui.service.status={phase:'paused',running:false};
+ ui.tick();await settle();
+ assert.match(ui.html,/Current DNS<\/span><code>192\.168\.1\.1<\/code>/);
+ assert.match(ui.html,/Disabling or quitting automatically restores network DNS/);
+ ui.service.status={phase:'error',running:false,conflict_program:'NordVPN DNS Leak Protection',conflict_dns:'127.0.0.2'};
+ ui.service.startup_diagnostics={last_engine_failure:{code:'local_dns_blocked'}};
+ ui.tick();await settle();
+ assert.match(ui.html,/Another program already manages DNS/);
+ assert.match(ui.html,/NordVPN DNS Leak Protection \(on 127\.0\.0\.2\) already manages DNS and blocks port 53/);
+ ui.service.status={phase:'error',running:false};
+ ui.service.startup_diagnostics={last_engine_failure:{code:'port_53_blocked'}};
+ ui.tick();await settle();
+ assert.match(ui.html,/DNS port 53 unreachable/);
+ assert.match(ui.html,/Your ISP, network, or another program is blocking DNS port 53/);
+ assert.doesNotMatch(ui.html,/HTTPS relay/i);
+ await ui.click('',{page:'general'});
+ assert.doesNotMatch(ui.html,/DNS transport|Official relay|relay-form/);
 });

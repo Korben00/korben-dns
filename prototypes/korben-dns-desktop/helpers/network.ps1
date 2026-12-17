@@ -139,6 +139,12 @@ function ConfigureFirewall {
     @{ firewall=$true }
 }
 try {
-    $result = switch ($Action) { inspect { InspectNetwork }; activate { ConfigureNetwork }; restore { RestoreNetwork }; stop { Get-NetFirewallRule -Group 'KORBEN DNS local sharing' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; @{stopped=$true;dns_kept=$true} }; firewall { ConfigureFirewall } }
+    $result = switch ($Action) {
+        inspect { InspectNetwork }
+        activate { ConfigureNetwork }
+        restore { RestoreNetwork }
+        stop { $null = RestoreNetwork; @{ stopped = $true; dns_kept = $false; restored = $true } }
+        firewall { ConfigureFirewall }
+    }
     ConvertTo-Json -InputObject $result -Depth 12 -Compress
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }

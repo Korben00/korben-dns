@@ -678,9 +678,10 @@ fn actual_authority_failure(probe: &crate::network_diagnostics::Probe) -> bool {
             && probe.truncated == Some(false);
     }
     matches!(probe.error.as_deref(), Some("diagnostic UDP timeout" | "diagnostic TCP timeout"
-        | "diagnostic TCP connection closed" | "diagnostic connection refused"))
+        | "diagnostic TCP connection closed" | "diagnostic connection refused"
+        | "diagnostic socket access denied (os error 10013)" | "diagnostic socket access denied"))
 }
-fn authority_network_failure(probes: &[crate::network_diagnostics::Probe]) -> Option<&'static str> {
+pub fn authority_network_failure(probes: &[crate::network_diagnostics::Probe]) -> Option<&'static str> {
     let direct: Vec<_> = probes.iter().filter(|p| p.scope == "authoritative").collect();
     if direct.is_empty() { return None; }
     // A normal or truncated authoritative answer is a usable path. A malformed
@@ -701,8 +702,12 @@ fn authority_network_failure(probes: &[crate::network_diagnostics::Probe]) -> Op
         attempted_family |= attempted_all;
     }
     if !attempted_family { return None; }
-    let refused = direct.iter().filter(|p| !no_authority_route(p))
-        .all(|p| p.response_received && p.error.is_none() && p.rcode == Some(5));
+    let active: Vec<_> = direct.iter().filter(|p| !no_authority_route(p)).collect();
+    let refused = active.iter().all(|p| p.response_received && p.error.is_none() && p.rcode == Some(5))
+        || active.iter().any(|p| matches!(
+            p.error.as_deref(),
+            Some("diagnostic socket access denied (os error 10013)" | "diagnostic socket access denied")
+        ));
     Some(if refused { "AUTHORITATIVE_DNS_REFUSED" } else { "AUTHORITATIVE_DNS_UNREACHABLE" })
 }
 
@@ -1031,6 +1036,12 @@ mod tests {
                 else { "diagnostic TCP timeout" }.into());
         }
         assert_eq!(authority_network_failure(&probes), Some("AUTHORITATIVE_DNS_UNREACHABLE"));
+        // Windows socket access denied (10013) on TCP with UDP timeout classifies as refused.
+        let mut denied = probes.clone();
+        for probe in denied.iter_mut().filter(|p| p.family == "ipv4" && p.transport == "tcp") {
+            probe.error = Some("diagnostic socket access denied (os error 10013)".into());
+        }
+        assert_eq!(authority_network_failure(&denied), Some("AUTHORITATIVE_DNS_REFUSED"));
         // A root or TLD that returns a genuine DNSKEY disproves a blanket
         // unavailable path, including a legitimate large-key UDP TC response.
         for truncated in [false, true] {
@@ -1053,6 +1064,7 @@ mod tests {
         monitor.transport_after = [now + TRANSPORT_RETRY; 2];
         let (sender, receiver) = mpsc::channel();
         sender.send(Measurement::Authorities(crate::network_diagnostics::Report {
+            authority_access_denied_10013: 0,
             checked_at: crate::now(), elapsed_ms: 100, probe_budget_ms: 3000,
             direct_answers_dnssec_validated: false, capabilities: vec![],
             local_validation_difference: vec![], local_policy_skipped: vec![], probes: refused_paths(),

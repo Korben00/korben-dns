@@ -164,10 +164,12 @@ def activate(state):
         # NetworkManager is restarting. Its profiles keep the values applied,
         # and only it can restore them: no other provider takes the snapshot.
         return {"applied": False}
+    active_links = None
     if nm:
         kept = 0
         changed = False
-        for link in links():
+        active_links = links()
+        for link in active_links:
             name = link["ifname"]
             uuid = run("nmcli", "-g", "GENERAL.CON-UUID", "device", "show", name)
             if not re.fullmatch(r"[a-fA-F0-9-]{36}", uuid): continue
@@ -188,11 +190,13 @@ def activate(state):
             run("nmcli", "connection", "modify", uuid, *arguments)
             run("nmcli", "device", "reapply", name)
             changed = True
-        if not records: raise RuntimeError("No active physical network connection was found")
-        return {"applied": True, "kept_changes": kept, "changed": changed}
-    elif shutil.which("resolvectl") and run("systemctl", "is-active", "systemd-resolved", check=False) == "active":
+        if records:
+            return {"applied": True, "kept_changes": kept, "changed": changed}
+        if before or not active_links:
+            raise RuntimeError("No active physical network connection was found")
+    if shutil.which("resolvectl") and run("systemctl", "is-active", "systemd-resolved", check=False) == "active":
         dns, domains, defaults = (link_values(k) for k in ("dns", "domain", "default-route"))
-        for link in links():
+        for link in (active_links if active_links is not None else links()):
             name = link["ifname"]
             records.append({"interface": name, "dns": dns.get(name, []), "domains": domains.get(name, []), "default": defaults.get(name, ["no"])[0]})
         if not records: raise RuntimeError("No active physical network connection was found")
@@ -200,6 +204,8 @@ def activate(state):
         pin_resolved()
         for record in records:
             apply_resolved(record["interface"], record)
+    elif nm:
+        raise RuntimeError("No active physical network connection was found")
     elif shutil.which("resolvconf"):
         save(snapshot, {"provider": "resolvconf", "records": []})
         run("resolvconf", "-a", "lo.korben-dns", input="nameserver 127.0.0.1\nnameserver ::1\n")
@@ -212,12 +218,12 @@ def activate(state):
     return {"applied": True, "changed": True}
 
 def stop(state):
-    """Close LAN firewall rules; restore system DNS on hosts where unprivileged accounts can bind port 53."""
+    """Restore previous system DNS settings and close LAN firewall rules."""
+    restore(state)
+    result = {"stopped": True, "dns_kept": False, "restored": True}
     if unprivileged_dns_port_exposed():
-        restore(state)
-        return {"stopped": True, "dns_kept": False, "restored": True, "unprivileged_port_exposed": True}
-    clear_firewall(state)
-    return {"stopped": True, "dns_kept": True}
+        result["unprivileged_port_exposed"] = True
+    return result
 
 def restore_nm(snapshot, data):
     if not shutil.which("nmcli") or run("nmcli", "-t", "-f", "RUNNING", "general", check=False) != "running":

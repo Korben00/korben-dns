@@ -20,6 +20,7 @@ pub mod proc;
 #[path = "../../../dns-personnel-macos/src/root.rs"]
 pub mod root;
 pub mod runtime;
+pub mod startup_diagnostics;
 #[path = "../../../dns-personnel-macos/src/recovery.rs"]
 pub mod recovery;
 #[path = "../../../dns-personnel-macos/src/relay.rs"]
@@ -317,6 +318,8 @@ impl Drop for Lock {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_trace: Option<startup_diagnostics::Trace>,
     #[serde(default)]
     pub resolution_mode: String,
     #[serde(default)]
@@ -351,11 +354,20 @@ pub struct Status {
     /// Linux host where net.ipv4.ip_unprivileged_port_start <= 53.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unprivileged_port_warning: Option<String>,
+    /// Local-UI-only name of a conflicting program or Windows service managing
+    /// DNS / port 53; excluded from diagnostic exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_program: Option<String>,
+    /// Local-UI-only third-party loopback DNS address (e.g. `127.0.0.2`);
+    /// excluded from diagnostic exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_dns: Option<String>,
 }
 impl Default for Status {
     fn default() -> Self {
         Self {
             resolution_mode: "direct".into(),
+            startup_trace: None,
             fallback_label: None,
             health: crate::health::View::default(),
             running: false,
@@ -375,6 +387,8 @@ impl Default for Status {
             certificate_warning: None,
             clock_wrong: false,
             unprivileged_port_warning: None,
+            conflict_program: None,
+            conflict_dns: None,
             controller_pid: std::process::id(),
             engine_generation: 0,
             sharing_error: None,

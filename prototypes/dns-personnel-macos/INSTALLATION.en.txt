@@ -1,4 +1,4 @@
-KORBEN DNS 0.8.22 — Apple Silicon / macOS 26.0+
+KORBEN DNS 0.8.29 — Apple Silicon / macOS 26.0+
 
 PARTIAL NETWORK FAILURES
 If only some sites fail, the general checks may still pass and automatic
@@ -25,6 +25,17 @@ is detected and restores that DNS too. If macOS stops the service without the
 app, 127.0.0.1 and ::1 stay until the app opens again. Removing the service
 keeps localhost configured: change DNS in System Settings → Network → your
 connection → Details → DNS. Closing Settings leaves the app in the menu bar.
+
+BLOCKED PORT 53, VPN, FIREWALL AND ISP
+Direct recursion requires DNS port 53 (locally on 127.0.0.1 / ::1 and outbound
+UDP/TCP to DNS authorities). Three situations can block it:
+- Another program already uses port 53 on your Mac.
+- A VPN or firewall enforces its own DNS or blocks port 53 (adjust this inside
+  the VPN; some VPNs allow setting 127.0.0.1 as a custom DNS server).
+- Your ISP or network blocks outbound port 53 (restrictive router, public Wi-Fi,
+  mobile carrier or corporate network).
+On macOS, the optional DNS over TLS fallback (port 853) described below can be
+used when the network blocks direct port 53 access.
 
 NETWORKS THAT ENFORCE THEIR OWN DNS
 Some networks answer every DNS query themselves and refuse direct resolution.

@@ -247,6 +247,232 @@ pub fn blocked_exact_address(addr: IpAddr) -> bool {
     }
 }
 
+/// Platform-independent summary of a WFP filter inspected after a port 53
+/// startup block, allowing unit tests on every host OS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WfpFilterSummary {
+    pub provider_name: Option<String>,
+    pub provider_description: Option<String>,
+    pub filter_name: String,
+    pub filter_description: String,
+    pub is_block: bool,
+    pub is_connect_layer: bool,
+    pub targets_port_53: bool,
+    pub is_korben_dns: bool,
+    pub is_builtin_microsoft: bool,
+}
+
+pub fn is_builtin_microsoft_provider(
+    provider_name: Option<&str>,
+    provider_description: Option<&str>,
+) -> bool {
+    if let Some(name) = provider_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = name.to_ascii_lowercase();
+        for prefix in [
+            "microsoft",
+            "windows",
+            "tcp/ip",
+            "ipsec",
+            "ike",
+            "wfplwfs",
+            "bfe",
+            "pare-feu",
+            "fournisseur",
+            "service ",
+            "qos",
+            "teredo",
+            "directaccess",
+            "nrpt",
+        ] {
+            if lower.starts_with(prefix) {
+                return true;
+            }
+        }
+    }
+    if let Some(desc) = provider_description.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = desc.to_ascii_lowercase();
+        if lower.contains("microsoft windows") || lower.contains("microsoft corporation") {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_suffix_ci<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    if value.len() < suffix.len() {
+        return None;
+    }
+    let split = value.len() - suffix.len();
+    if !value.is_char_boundary(split) {
+        return None;
+    }
+    if value[split..].eq_ignore_ascii_case(suffix) {
+        Some(value[..split].trim_end())
+    } else {
+        None
+    }
+}
+
+fn clean_filter_name(raw: &str) -> String {
+    let mut text = raw.trim().to_owned();
+    loop {
+        let next = [
+            "(authconnect v4)",
+            "(authconnect v6)",
+            "(authrecvaccept v4)",
+            "(authrecvaccept v6)",
+            "(datagramdata v4)",
+            "(datagramdata v6)",
+            "- dns block",
+            "- application-layer block",
+            "- outbound block",
+            "filter",
+            "v4",
+            "v6",
+        ]
+        .iter()
+        .find_map(|suffix| strip_suffix_ci(&text, suffix).map(str::to_owned));
+        match next {
+            Some(trimmed) if !trimmed.is_empty() && trimmed.len() < text.len() => {
+                text = trimmed.trim_end_matches(['-', ':', ' ']).trim().to_owned();
+            }
+            _ => break,
+        }
+    }
+    text
+}
+
+fn clean_provider_name(raw: &str) -> String {
+    let mut text = raw.trim().to_owned();
+    for suffix in [" provider", " service", " wfp provider", " wfp"] {
+        if let Some(trimmed) = strip_suffix_ci(&text, suffix) {
+            if !trimmed.is_empty() {
+                text = trimmed.to_owned();
+            }
+        }
+    }
+    text
+}
+
+fn is_low_level_driver_provider(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "ndivert" | "windivert" | "wintun" | "tap" | "ndis" | "bfe" | "wfp"
+    )
+}
+
+fn is_generic_filter_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    for generic in [
+        "dns",
+        "dns block",
+        "block dns",
+        "block outbound dns",
+        "block port 53",
+        "port 53",
+        "dns leak protection",
+        "outbound block",
+        "application-layer block",
+        "firewall",
+        "block all",
+        "default block",
+        "permanent filters",
+        "permanent",
+        "leakblock",
+    ] {
+        if lower == generic {
+            return true;
+        }
+    }
+    lower.starts_with("block ") || lower.starts_with("deny ")
+}
+
+fn mentions_dns(name: &str, description: &str) -> bool {
+    let combined = format!("{} {}", name.to_ascii_lowercase(), description.to_ascii_lowercase());
+    combined.contains("dns") || combined.contains("port 53")
+}
+
+pub fn format_blocker_label(provider_name: Option<&str>, filter_name: &str) -> Option<String> {
+    let clean_provider = provider_name
+        .map(clean_provider_name)
+        .and_then(|s| crate::os::sanitize_program_name(&s));
+    let clean_filter = crate::os::sanitize_program_name(&clean_filter_name(filter_name));
+
+    let raw = match (clean_provider, clean_filter) {
+        (Some(provider), Some(filter)) if !is_generic_filter_name(&filter) => {
+            let filter_lower = filter.to_ascii_lowercase();
+            let provider_lower = provider.to_ascii_lowercase();
+            if filter_lower.contains(&provider_lower) || is_low_level_driver_provider(&provider) {
+                filter
+            } else {
+                format!("{provider} ({filter})")
+            }
+        }
+        (Some(provider), _) if !is_low_level_driver_provider(&provider) => provider,
+        (_, Some(filter)) => filter,
+        (Some(provider), None) => provider,
+        (None, None) => return None,
+    };
+    crate::os::sanitize_program_name(&raw)
+}
+
+/// Identifies the third-party Windows WFP blocker responsible for a port 53
+/// startup refusal.
+///
+/// Tier 1 (always enabled): explicit non-Microsoft `BLOCK` filters targeting
+/// remote port 53 or mentioning DNS on outbound connect/transport layers.
+/// Tier 2 (only when `allow_broad_block` is true, e.g. after `os error 10013`):
+/// generic non-Microsoft `BLOCK` filters on `ALE_AUTH_CONNECT` (such as a VPN
+/// kill switch without a separate port-53 rule).
+pub fn identify_port_53_blocker(
+    filters: &[WfpFilterSummary],
+    allow_broad_block: bool,
+) -> Option<String> {
+    let mut tier1_port: Vec<String> = Vec::new();
+    let mut tier1_dns: Vec<String> = Vec::new();
+    let mut tier2_broad: Vec<String> = Vec::new();
+
+    for filter in filters {
+        if !filter.is_block
+            || !filter.is_connect_layer
+            || filter.is_korben_dns
+            || filter.is_builtin_microsoft
+        {
+            continue;
+        }
+        if is_builtin_microsoft_provider(
+            filter.provider_name.as_deref(),
+            filter.provider_description.as_deref(),
+        ) {
+            continue;
+        }
+        let Some(label) = format_blocker_label(
+            filter.provider_name.as_deref(),
+            &filter.filter_name,
+        ) else {
+            continue;
+        };
+        if filter.targets_port_53 {
+            tier1_port.push(label);
+        } else if mentions_dns(&filter.filter_name, &filter.filter_description) {
+            tier1_dns.push(label);
+        } else if allow_broad_block {
+            tier2_broad.push(label);
+        }
+    }
+
+    for mut bucket in [tier1_port, tier1_dns, tier2_broad] {
+        if !bucket.is_empty() {
+            bucket.sort();
+            return bucket.into_iter().next();
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -878,10 +1104,183 @@ mod platform {
         let non_service_sd = LocalSd::from_sddl(NON_SERVICE_USER_SDDL)?;
         verify_in_engine(&engine, app_id.as_ptr(), &local_service_sd, &non_service_sd)
     }
+
+    fn guid_bytes(g: &GUID) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&g.data1.to_le_bytes());
+        out[4..6].copy_from_slice(&g.data2.to_le_bytes());
+        out[6..8].copy_from_slice(&g.data3.to_le_bytes());
+        out[8..16].copy_from_slice(&g.data4);
+        out
+    }
+
+    fn read_pwstr(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 512 {
+            let unit = unsafe { *ptr.add(len) };
+            if unit == 0 {
+                break;
+            }
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        String::from_utf16_lossy(slice).trim().to_owned()
+    }
+
+    fn is_connect_layer(layer: &GUID) -> bool {
+        guid_eq(layer, &FWPM_LAYER_ALE_AUTH_CONNECT_V4)
+            || guid_eq(layer, &FWPM_LAYER_ALE_AUTH_CONNECT_V6)
+            || guid_eq(layer, &FWPM_LAYER_OUTBOUND_TRANSPORT_V4)
+            || guid_eq(layer, &FWPM_LAYER_OUTBOUND_TRANSPORT_V6)
+    }
+
+    fn condition_targets_port_53(condition: &FWPM_FILTER_CONDITION0) -> bool {
+        if !guid_eq(&condition.fieldKey, &FWPM_CONDITION_IP_REMOTE_PORT) {
+            return false;
+        }
+        if condition.matchType == FWP_MATCH_EQUAL && condition.conditionValue.r#type == FWP_UINT16 {
+            return unsafe { condition.conditionValue.Anonymous.uint16 } == DNS_PORT;
+        }
+        if condition.matchType == FWP_MATCH_RANGE
+            && condition.conditionValue.r#type == FWP_RANGE_TYPE
+        {
+            let range = unsafe { condition.conditionValue.Anonymous.rangeValue };
+            if range.is_null() {
+                return false;
+            }
+            let r = unsafe { &*range };
+            if r.valueLow.r#type == FWP_UINT16 && r.valueHigh.r#type == FWP_UINT16 {
+                let low = unsafe { r.valueLow.Anonymous.uint16 };
+                let high = unsafe { r.valueHigh.Anonymous.uint16 };
+                return low <= DNS_PORT && DNS_PORT <= high && !(low <= 1 && high == u16::MAX);
+            }
+        }
+        false
+    }
+
+    fn is_builtin_filter_name(name: &str) -> bool {
+        let lower = name.trim().to_ascii_lowercase();
+        lower.is_empty()
+            || lower == "appcontainerloopback"
+            || lower.starts_with("quarantine default ")
+            || lower.starts_with("boot-time")
+            || lower.starts_with("filtre de d")
+    }
+
+    pub fn detect_port_53_blocker(allow_broad_block: bool) -> Option<String> {
+        let engine = WfpEngine::open().ok()?;
+        let enumerator = WfpEnumHandle::create(&engine).ok()?;
+        let own_sublayer = to_guid(SUBLAYER_KEY);
+        let mut provider_cache: std::collections::HashMap<
+            [u8; 16],
+            (Option<String>, Option<String>),
+        > = std::collections::HashMap::new();
+        let mut summaries: Vec<WfpFilterSummary> = Vec::new();
+
+        loop {
+            let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
+            let mut returned: u32 = 0;
+            let code = unsafe {
+                FwpmFilterEnum0(
+                    engine.handle(),
+                    enumerator.handle,
+                    128,
+                    &mut entries,
+                    &mut returned,
+                )
+            };
+            if code != ERROR_SUCCESS {
+                break;
+            }
+            let _guard = WfpPtr(entries);
+            if returned == 0 || entries.is_null() {
+                break;
+            }
+            for i in 0..returned as usize {
+                let raw = unsafe { *entries.add(i) };
+                if raw.is_null() {
+                    continue;
+                }
+                let filter = unsafe { &*raw };
+                if filter.action.r#type != FWP_ACTION_BLOCK || !is_connect_layer(&filter.layerKey) {
+                    continue;
+                }
+                let is_korben_dns = guid_eq(&filter.subLayerKey, &own_sublayer);
+                let filter_name = read_pwstr(filter.displayData.name);
+                let filter_description = read_pwstr(filter.displayData.description);
+
+                let (provider_name, provider_description) = if filter.providerKey.is_null() {
+                    (None, None)
+                } else {
+                    let key = unsafe { *filter.providerKey };
+                    let cache_key = guid_bytes(&key);
+                    provider_cache
+                        .entry(cache_key)
+                        .or_insert_with(|| {
+                            let mut raw_provider: *mut FWPM_PROVIDER0 = std::ptr::null_mut();
+                            let pcode = unsafe {
+                                FwpmProviderGetByKey0(engine.handle(), &key, &mut raw_provider)
+                            };
+                            if pcode != ERROR_SUCCESS || raw_provider.is_null() {
+                                return (None, None);
+                            }
+                            let pguard = WfpPtr(raw_provider);
+                            let provider = unsafe { &*pguard.as_ptr() };
+                            let name = read_pwstr(provider.displayData.name);
+                            let desc = read_pwstr(provider.displayData.description);
+                            (
+                                (!name.is_empty()).then_some(name),
+                                (!desc.is_empty()).then_some(desc),
+                            )
+                        })
+                        .clone()
+                };
+
+                let conditions =
+                    if filter.numFilterConditions == 0 || filter.filterCondition.is_null() {
+                        &[][..]
+                    } else {
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                filter.filterCondition,
+                                filter.numFilterConditions as usize,
+                            )
+                        }
+                    };
+                let targets_port_53 = conditions.iter().any(condition_targets_port_53);
+                let is_builtin_microsoft = is_builtin_microsoft_provider(
+                    provider_name.as_deref(),
+                    provider_description.as_deref(),
+                ) || (provider_name.is_none()
+                    && is_builtin_filter_name(&filter_name));
+
+                summaries.push(WfpFilterSummary {
+                    provider_name,
+                    provider_description,
+                    filter_name,
+                    filter_description,
+                    is_block: true,
+                    is_connect_layer: true,
+                    targets_port_53,
+                    is_korben_dns,
+                    is_builtin_microsoft,
+                });
+            }
+        }
+        identify_port_53_blocker(&summaries, allow_broad_block)
+    }
 }
 
 #[cfg(windows)]
-pub use platform::{ensure, remove, verify};
+pub use platform::{detect_port_53_blocker, ensure, remove, verify};
+
+#[cfg(not(windows))]
+pub fn detect_port_53_blocker(_allow_broad_block: bool) -> Option<String> {
+    None
+}
 
 #[cfg(test)]
 mod tests {
@@ -991,5 +1390,150 @@ mod tests {
             );
             assert_eq!(has_wildcard, expects_wildcard, "wildcard rule mismatch on {layer:?}");
         }
+    }
+
+    #[test]
+    fn identifies_nordvpn_dns_leak_protection_over_kaspersky_and_microsoft() {
+        let filters = vec![
+            WfpFilterSummary {
+                provider_name: Some("Microsoft Corporation".into()),
+                provider_description: None,
+                filter_name: "AppContainerLoopback".into(),
+                filter_description: String::new(),
+                is_block: true,
+                is_connect_layer: true,
+                targets_port_53: false,
+                is_korben_dns: false,
+                is_builtin_microsoft: true,
+            },
+            WfpFilterSummary {
+                provider_name: None,
+                provider_description: None,
+                filter_name: "KORBEN DNS Block Loopback Bind V4".into(),
+                filter_description: String::new(),
+                is_block: true,
+                is_connect_layer: false,
+                targets_port_53: false,
+                is_korben_dns: true,
+                is_builtin_microsoft: false,
+            },
+            WfpFilterSummary {
+                provider_name: Some("Kaspersky Lab Provider".into()),
+                provider_description: Some("Kaspersky Lab WFP Traffic processing filter Provider".into()),
+                filter_name: "Kaspersky Lab Permanent Filters Filter".into(),
+                filter_description: String::new(),
+                is_block: true,
+                is_connect_layer: true,
+                targets_port_53: false,
+                is_korben_dns: false,
+                is_builtin_microsoft: false,
+            },
+            WfpFilterSummary {
+                provider_name: Some("NDivert".into()),
+                provider_description: Some("NDivert service".into()),
+                filter_name: "NordVPN DNS Leak Protection - DNS block (AuthConnect v4)".into(),
+                filter_description: String::new(),
+                is_block: true,
+                is_connect_layer: true,
+                targets_port_53: true,
+                is_korben_dns: false,
+                is_builtin_microsoft: false,
+            },
+            WfpFilterSummary {
+                provider_name: Some("NDivert".into()),
+                provider_description: Some("NDivert service".into()),
+                filter_name: "NordVPN LeakBlock - Application-layer block (AuthConnect v4)".into(),
+                filter_description: String::new(),
+                is_block: true,
+                is_connect_layer: true,
+                targets_port_53: false,
+                is_korben_dns: false,
+                is_builtin_microsoft: false,
+            },
+        ];
+
+        assert_eq!(
+            identify_port_53_blocker(&filters, true),
+            Some("NordVPN DNS Leak Protection".into())
+        );
+        assert_eq!(
+            identify_port_53_blocker(&filters, false),
+            Some("NordVPN DNS Leak Protection".into())
+        );
+    }
+
+    #[test]
+    fn clean_windows_and_isp_timeout_do_not_produce_false_positives() {
+        let clean = vec![
+            WfpFilterSummary {
+                provider_name: Some("Microsoft Corporation".into()),
+                provider_description: Some("Fournisseur intégré à Microsoft Windows".into()),
+                filter_name: "AppContainerLoopback".into(),
+                filter_description: String::new(),
+                is_block: true,
+                is_connect_layer: true,
+                targets_port_53: true,
+                is_korben_dns: false,
+                is_builtin_microsoft: false,
+            },
+            WfpFilterSummary {
+                provider_name: None,
+                provider_description: None,
+                filter_name: "KORBEN DNS Block Loopback Bind V4".into(),
+                filter_description: String::new(),
+                is_block: true,
+                is_connect_layer: true,
+                targets_port_53: true,
+                is_korben_dns: true,
+                is_builtin_microsoft: false,
+            },
+        ];
+        assert_eq!(identify_port_53_blocker(&clean, true), None);
+
+        // Kaspersky broad TCP block alone must NOT be blamed on an ISP timeout
+        // (allow_broad_block = false), only when a real local 10013 occurred.
+        let broad_only = vec![WfpFilterSummary {
+            provider_name: Some("Kaspersky Lab Provider".into()),
+            provider_description: None,
+            filter_name: "Kaspersky Lab Permanent Filters Filter".into(),
+            filter_description: String::new(),
+            is_block: true,
+            is_connect_layer: true,
+            targets_port_53: false,
+            is_korben_dns: false,
+            is_builtin_microsoft: false,
+        }];
+        assert_eq!(identify_port_53_blocker(&broad_only, false), None);
+        assert_eq!(
+            identify_port_53_blocker(&broad_only, true),
+            Some("Kaspersky Lab Permanent Filters".into())
+        );
+    }
+
+    #[test]
+    fn formats_third_party_vpn_and_firewall_labels_cleanly() {
+        assert_eq!(
+            format_blocker_label(
+                Some("NDivert"),
+                "NordVPN DNS Leak Protection - DNS block (AuthConnect v4)"
+            ),
+            Some("NordVPN DNS Leak Protection".into())
+        );
+        assert_eq!(
+            format_blocker_label(Some("ProtonVPN"), "Block DNS"),
+            Some("ProtonVPN".into())
+        );
+        assert_eq!(
+            format_blocker_label(Some("Mullvad VPN"), "Mullvad VPN DNS block"),
+            Some("Mullvad VPN DNS block".into())
+        );
+        assert_eq!(
+            format_blocker_label(Some("AdGuard"), "DNS"),
+            Some("AdGuard".into())
+        );
+        assert_eq!(
+            format_blocker_label(Some("ProtonVPN"), "Split Tunnel DNS Guard"),
+            Some("ProtonVPN (Split Tunnel DNS Guard)".into())
+        );
     }
 }

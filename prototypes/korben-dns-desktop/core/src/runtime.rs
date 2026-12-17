@@ -4,13 +4,14 @@ use crate::{
     ipc::{Request, Server},
     now, os, preferences,
     proc::Process,
+    startup_diagnostics::{unbound_error, Observation, Stage, Step, Trace},
     read_bounded, root, service, Paths, Result, Status,
 };
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Write},
-    net::{TcpListener, ToSocketAddrs, UdpSocket},
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -42,6 +43,14 @@ pub fn query(name: &str, kind: &str) -> Result<Vec<u8>> {
 /// With checking disabled, the engine returns what the servers publish,
 /// signatures included, without validating it.
 fn query_flags(name: &str, kind: &str, checking_disabled: bool) -> Result<Vec<u8>> {
+    let mut data = local_question(name, kind)?;
+    data[2] = 1;
+    data[3] = if checking_disabled { 0x30 } else { 0x20 };
+    data[11] = 1;
+    data.extend([0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 0]);
+    Ok(data)
+}
+fn local_question(name: &str, kind: &str) -> Result<Vec<u8>> {
     let kind: u16 = match kind {
         "A" => 1,
         "AAAA" => 28,
@@ -50,7 +59,7 @@ fn query_flags(name: &str, kind: &str, checking_disabled: bool) -> Result<Vec<u8
         "HTTPS" => 65,
         _ => return Err("Unsupported DNS record type".into()),
     };
-    let mut data = vec![0x4b, 0x44, 0x01, 0x20, 0, 1, 0, 0, 0, 0, 0, 1];
+    let mut data = vec![0x4b, 0x44, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     if name != "." {
         for label in name.trim_end_matches('.').split('.') {
             if label.is_empty()
@@ -71,11 +80,6 @@ fn query_flags(name: &str, kind: &str, checking_disabled: bool) -> Result<Vec<u8
     data.push(0);
     data.extend(kind.to_be_bytes());
     data.extend([0, 1]);
-    // EDNS0, DO bit: request DNSSEC records and an authenticated answer.
-    data.extend([0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 0]);
-    if checking_disabled {
-        data[3] |= 0x10;
-    }
     Ok(data)
 }
 fn skip_name(data: &[u8], mut offset: usize) -> Result<usize> {
@@ -160,17 +164,100 @@ pub fn response(bytes: &[u8]) -> Result<Value> {
     )
 }
 fn probe_bytes(port: u16, wire: &[u8]) -> Result<Vec<u8>> {
-    let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    socket
-        .set_read_timeout(Some(Duration::from_secs(8)))
-        .map_err(|e| e.to_string())?;
-    socket
-        .connect(("127.0.0.1", port))
-        .map_err(|e| e.to_string())?;
-    socket.send(wire).map_err(|e| e.to_string())?;
+    local_exchange(port, wire, Duration::from_secs(8), &mut None).map_err(|error| error.to_string())
+}
+fn local_exchange(port: u16, wire: &[u8], timeout: Duration, stage: &mut Option<Stage>) -> std::io::Result<Vec<u8>> {
+    *stage = Some(Stage::Bind);
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    *stage = Some(Stage::Configure);
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    *stage = Some(Stage::Connect);
+    socket.connect(("127.0.0.1", port))?;
+    *stage = Some(Stage::Send);
+    socket.send(wire)?;
+    *stage = Some(Stage::Receive);
     let mut answer = [0u8; 65535];
-    let size = socket.recv(&mut answer).map_err(|e| e.to_string())?;
+    let size = socket.recv(&mut answer)?;
     Ok(answer[..size].to_vec())
+}
+fn tcp_canary(port: u16, wire: &[u8], stage: &mut Option<Stage>) -> std::io::Result<Vec<u8>> {
+    use std::io::ErrorKind;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let remaining = || deadline.checked_duration_since(Instant::now()).filter(|time| !time.is_zero())
+        .ok_or_else(|| std::io::Error::from(ErrorKind::TimedOut));
+    *stage = Some(Stage::Connect);
+    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), remaining()?)?;
+    *stage = Some(Stage::Configure);
+    stream.set_write_timeout(Some(remaining()?))?;
+    *stage = Some(Stage::Send);
+    let mut frame = (wire.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(wire);
+    stream.write_all(&frame)?;
+    *stage = Some(Stage::Receive);
+    let mut receive = |mut buffer: &mut [u8]| -> std::io::Result<()> {
+        while !buffer.is_empty() {
+            stream.set_read_timeout(Some(remaining()?))?;
+            let size = stream.read(buffer)?;
+            if size == 0 { return Err(ErrorKind::UnexpectedEof.into()); }
+            buffer = &mut buffer[size..];
+        }
+        Ok(())
+    };
+    let mut length = [0; 2];
+    receive(&mut length)?;
+    let mut answer = vec![0; u16::from_be_bytes(length) as usize];
+    receive(&mut answer)?;
+    Ok(answer)
+}
+fn startup_probe(port: u16, wire: Result<Vec<u8>>, seconds: u64, tcp: bool, stage: &mut Option<Stage>) -> std::result::Result<Value, Observation> {
+    use std::io::ErrorKind;
+    let wire = wire.map_err(|_| Observation::Other)?;
+    let exchange = if tcp { tcp_canary(port, &wire, stage) } else { local_exchange(port, &wire, Duration::from_secs(seconds), stage) };
+    let bytes = exchange.map_err(|error| match error.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => Observation::Timeout,
+        ErrorKind::PermissionDenied => Observation::AccessDenied,
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset => Observation::Refused,
+        _ => Observation::Other,
+    })?;
+    *stage = Some(Stage::Decode);
+    let answer = response(&bytes).map_err(|_| Observation::InvalidResponse)?;
+    *stage = None;
+    Ok(answer)
+}
+fn local_canary(port: u16, tcp: bool, stage: &mut Option<Stage>) -> Observation {
+    let question = local_question("health.dns-personnel.test", "A");
+    match startup_probe(port, question, 1, tcp, stage) {
+        Ok(answer) if answer["rcode"] == 0 && answer["addresses"] == json!(["127.0.0.53"]) => Observation::ExpectedAnswer,
+        Ok(_) => Observation::UnexpectedAnswer,
+        Err(error) => error,
+    }
+}
+fn query_counter(stats: &str) -> Option<u64> {
+    stats.lines().find_map(|line| line.strip_prefix("total.num.queries=")?.trim().parse().ok())
+}
+
+fn diagnose_local(paths: &Paths, port: u16, engine: &mut Engine, status: &mut Status) {
+    let trace = &mut engine.trace;
+    #[cfg(windows)]
+    {
+        trace.udp_listener = os::windows::dns_listener(port, engine.child.id(), false);
+        trace.tcp_listener = os::windows::dns_listener(port, engine.child.id(), true);
+        if status.persistent && port == crate::wfp::DNS_PORT {
+            trace.engine_local_service = os::windows::process_owner(engine.child.id()).map(|sid| sid == "S-1-5-19");
+            trace.wfp_rules_verified = Some(crate::wfp::verify(&paths.unbound()).is_ok());
+        }
+    }
+    let mut counter = || {
+        beat(paths, status);
+        control(paths, &["stats_noreset"]).ok().and_then(|text| query_counter(&text))
+    };
+    let before = counter();
+    trace.local_canary = Some(local_canary(port, false, &mut trace.udp_io));
+    let middle = counter();
+    trace.udp_query_delta = middle.zip(before).and_then(|(end, start)| end.checked_sub(start));
+    trace.local_canary_tcp = Some(local_canary(port, true, &mut trace.tcp_io));
+    trace.tcp_query_delta = counter().zip(middle).and_then(|(end, start)| end.checked_sub(start));
 }
 /// A validation refused for the dates of a signature, or signatures the
 /// servers publish right now that all exclude this computer's time.
@@ -454,6 +541,8 @@ fn retry_delay(failures: u32) -> u64 {
     (30u64 << failures.saturating_sub(1).min(6)).min(1800)
 }
 struct Engine {
+    trace: Trace,
+    startup_error: Arc<std::sync::Mutex<Option<Observation>>>,
     child: Process,
     bridge: Option<crate::relay::Bridge>,
     guard: Child,
@@ -474,6 +563,8 @@ impl Engine {
         let deadline = logging.clone();
         let stderr = child.take_stderr().ok_or("Resolver stderr missing")?;
         let log_path = paths.state.join("unbound.log");
+        let startup_error = Arc::new(std::sync::Mutex::new(None));
+        let observed = startup_error.clone();
         std::thread::spawn(move || {
             for bytes in BufReader::new(stderr)
                 .split(b'\n')
@@ -488,6 +579,10 @@ impl Engine {
                         activity::collect(&line);
                     }
                     continue;
+                }
+                if let Some(category) = unbound_error(&line) {
+                    let mut last = observed.lock().unwrap_or_else(|error| error.into_inner());
+                    if last.is_none() || category != Observation::Other { *last = Some(category); }
                 }
                 if fs::metadata(&log_path).is_ok_and(|v| v.len() > 1048576) {
                     let _ = fs::rename(&log_path, log_path.with_extension("previous.log"));
@@ -520,6 +615,8 @@ impl Engine {
             }
         };
         Ok(Self {
+            trace: Trace::default(),
+            startup_error,
             child,
             bridge,
             guard,
@@ -543,28 +640,34 @@ impl Engine {
         port: u16,
         serial: Option<u32>,
         persistent: bool,
-        beat: &mut dyn FnMut(),
+        beat: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let end = Instant::now() + Duration::from_secs(60);
         while Instant::now() < end {
-            beat();
+            self.trace = Trace { attempts: self.trace.attempts + 1, ..Trace::default() };
+            beat()?;
             if !startup_intent(paths, persistent)? {
                 return Err("Resolver startup cancelled".into());
             }
             if self.child.exited()? {
+                self.trace.step = Some(Step::EngineExited);
                 return Err("Unbound exited during startup; see diagnostics".into());
             }
-            if control(paths, &["status"]).is_ok() {
-                beat();
-                match control(paths, &["list_forwards"]) {
-                    Ok(value) if !value.trim().is_empty() => return Err("Unexpected DNS forwarder configured".into()),
-                    Err(_) => continue,
-                    _ => {}
+            if self.trace.control(Step::ControlStatus, control(paths, &["status"])).is_some() {
+                beat()?;
+                let Some(forwards) = self.trace.control(Step::ListForwards, control(paths, &["list_forwards"])) else { continue };
+                if !forwards.trim().is_empty() {
+                    self.trace.step = Some(Step::UnexpectedForwarder);
+                    return Err("Unexpected DNS forwarder configured".into());
                 }
-                beat();
-                let matches = control(paths, &["list_auth_zones"])
-                    .is_ok_and(|zones| root_configuration_matches(&zones, serial));
-                if !matches {
+                beat()?;
+                let zones = self.trace.control(Step::ListAuthZones, control(paths, &["list_auth_zones"]));
+                if !zones.as_ref().is_some_and(|text| root_configuration_matches(text, serial)) {
+                    if let Some(text) = zones {
+                        self.trace.step = Some(if serial.is_none() { Step::UnexpectedZone }
+                            else if root_configuration_matches(&text, None) { Step::ZoneMissing }
+                            else { Step::ZoneSerialMismatch });
+                    }
                     std::thread::sleep(Duration::from_millis(150));
                     continue;
                 }
@@ -573,19 +676,35 @@ impl Engine {
                 // it takes system DNS: without a network, or with a clock
                 // DNSSEC rejects, it would answer SERVFAIL to every name, NTP
                 // servers included, and the clock could never be corrected.
-                beat();
-                if let Ok(answer) = probe(port, ".", "SOA") {
-                    if answer["rcode"] == 0
-                        && answer["ad"] == true
-                        && serial.is_none_or(|serial| answer["serial"] == serial)
-                    {
+                beat()?;
+                self.trace.step = Some(Step::RootProbe);
+                let answer = startup_probe(port, query(".", "SOA"), 8, false, &mut self.trace.root_io);
+                if let Ok(answer) = answer {
+                    if self.trace.root_answer(&answer, serial) {
                         return Ok(());
                     }
                     // A signature outside its validity window does not become
                     // valid by waiting: the clock is wrong, say so at once.
-                    beat();
+                    beat()?;
                     if answer["rcode"] != 0 && clock_wrong(port, &answer) {
                         return Err(CLOCK_ERROR.into());
+                    }
+                } else {
+                    self.trace.error = answer.err();
+                    // Fail fast when local port 53 access is actively denied
+                    // (e.g. Windows 10013) instead of waiting the full 60 s.
+                    if self.trace.attempts >= 2
+                        && matches!(
+                            self.trace.error,
+                            Some(Observation::AccessDenied | Observation::Timeout)
+                        )
+                    {
+                        let mut tcp_stage = None;
+                        if local_canary(port, true, &mut tcp_stage) == Observation::AccessDenied {
+                            self.trace.local_canary_tcp = Some(Observation::AccessDenied);
+                            self.trace.tcp_io = tcp_stage;
+                            break;
+                        }
                     }
                 }
             }
@@ -611,7 +730,10 @@ impl Engine {
         control_retry(paths, &["fast_reload"], status)?;
         control_retry(paths, &["flush_zone", "."], status)?;
         let persistent = status.persistent;
-        self.ready(paths, port, root.map(|value| value.meta.serial), persistent, &mut || beat(paths, status))
+        self.ready(paths, port, root.map(|value| value.meta.serial), persistent, &mut || {
+            beat(paths, status);
+            Ok(())
+        })
     }
     fn stop(mut self, paths: &Paths) {
         let _ = self.guard.kill();
@@ -632,6 +754,113 @@ fn local_answer(port: u16) -> bool {
             .is_some_and(|v| v.iter().any(|a| a == "127.0.0.53"))
     })
 }
+struct StartupIpc<'a> {
+    server: &'a Server,
+    owner: &'a str,
+    pending: Option<(TcpStream, Request)>,
+}
+
+fn certificate_view(paths: &Paths) -> Result<Value> {
+    Ok(json!({"ca_pem":String::from_utf8_lossy(&read_bounded(&paths.state.join("tls/ca.pem"),65536)?),
+              "server_pem":String::from_utf8_lossy(&read_bounded(&paths.state.join("tls/server.pem"),65536)?)}))
+}
+
+impl StartupIpc<'_> {
+    fn poll(&mut self, paths: &Paths, status: &Status, inspector: &Inspector) -> Result<()> {
+        if self.pending.is_some() { return Ok(()); }
+        for _ in 0..4 {
+            let Some((stream, request)) = self.server.accept()? else { break };
+            let result = match request {
+                Request::Inspect => snapshot(paths, status, inspector, None),
+                Request::Certificate => certificate_view(paths),
+                Request::Attach { pid, start_enabled: None } => crate::ui_session::attach(pid, self.owner).and_then(|_| {
+                    let mut view = snapshot(paths, status, inspector, None)?;
+                    view["attached"] = json!(true);
+                    Ok(view)
+                }),
+                command => {
+                    let cancel = matches!(command, Request::Shutdown | Request::Stop);
+                    self.pending = Some((stream, command));
+                    if cancel { return Err("Resolver startup cancelled".into()); }
+                    break;
+                }
+            };
+            Server::reply(stream, result);
+        }
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<(TcpStream, Request)>> {
+        match self.pending.take() {
+            Some(command) => Ok(Some(command)),
+            None => self.server.accept(),
+        }
+    }
+}
+
+pub(crate) fn classify_authority_startup_block(
+    report: &crate::network_diagnostics::Report,
+    third_party_loopback: bool,
+) -> Option<(&'static str, Trace)> {
+    if report.authority_access_denied_10013 > 0 {
+        return Some((
+            "Local DNS access on port 53 is blocked",
+            Trace {
+                error: Some(Observation::AccessDenied),
+                third_party_loopback_dns: Some(third_party_loopback),
+                ..Trace::default()
+            },
+        ));
+    }
+    match crate::health::authority_network_failure(&report.probes) {
+        Some("AUTHORITATIVE_DNS_REFUSED") => {
+            let reason = if third_party_loopback {
+                "Local DNS access on port 53 is blocked"
+            } else {
+                "Direct DNS access on port 53 is refused by the network"
+            };
+            Some((
+                reason,
+                Trace {
+                    error: Some(Observation::AccessDenied),
+                    third_party_loopback_dns: Some(third_party_loopback),
+                    ..Trace::default()
+                },
+            ))
+        }
+        Some("AUTHORITATIVE_DNS_UNREACHABLE") => Some((
+            "Direct DNS access on port 53 is blocked or unreachable",
+            Trace {
+                error: Some(Observation::Timeout),
+                third_party_loopback_dns: Some(third_party_loopback),
+                ..Trace::default()
+            },
+        )),
+        _ => None,
+    }
+}
+
+fn is_startup_refusal(error: &str) -> bool {
+    error.starts_with("Port 53 is already occupied on ")
+        || error.starts_with("Local DNS access on port 53 is blocked")
+        || error.starts_with("Direct DNS access on port 53 is ")
+}
+
+fn stop_network_and_wfp(paths: &Paths, status: &mut Status, inspector: &mut Inspector) -> Result<()> {
+    beat(paths, status);
+    let receipt = os::network(paths, "stop")?;
+    if receipt["dns_kept"] == false {
+        status.system_dns_changed = false;
+        #[cfg(windows)]
+        {
+            let _ = crate::wfp::remove();
+        }
+    }
+    inspector.invalidate();
+    inspector.refresh(paths);
+    Ok(())
+}
+
 /// Launches the engine, waits until it answers, then hands it system DNS and
 /// the LAN firewall. `root` is None for direct root recursion.
 fn start_engine(
@@ -642,7 +871,11 @@ fn start_engine(
     persistent: bool,
     status: &mut Status,
     inspector: &mut Inspector,
+    ipc: &mut StartupIpc<'_>,
 ) -> Result<Engine> {
+    status.startup_trace = None;
+    status.conflict_program = None;
+    status.conflict_dns = None;
     // Each bounded step below is preceded by a heartbeat (see `beat`): their
     // sum (checkconf 5 s, readiness, PowerShell network activation 20 s,
     // firewall 20 s) exceeded the guard's 30 s on a slow machine.
@@ -651,22 +884,112 @@ fn start_engine(
     }
     let intent = preferences::load(paths)?;
     let lan = inspector.lan();
+    if let Err(error) = os::ensure_dns_port_available(paths, port) {
+        status.conflict_program = os::program_name_from_conflict_message(&error);
+        return Err(error);
+    }
+    let current_network = if persistent {
+        let cached = inspector.view();
+        if cached["pending"] == true {
+            beat(paths, status);
+            os::network(paths, "inspect").unwrap_or(cached)
+        } else {
+            cached
+        }
+    } else {
+        json!({})
+    };
+    let third_party_loopback = service::third_party_loopback_dns(&current_network);
+    if let Some(loopback_ip) = third_party_loopback {
+        status.conflict_dns = Some(loopback_ip.to_string());
+        status.conflict_program = os::dns_program_on_address(loopback_ip, port);
+    }
+    if persistent && intent.relay.is_none() {
+        beat(paths, status);
+        let report = crate::network_diagnostics::capture_authorities();
+        if !startup_intent(paths, persistent)? {
+            return Err("Resolver startup cancelled".into());
+        }
+        if let Some((mut reason, trace)) =
+            classify_authority_startup_block(&report, third_party_loopback.is_some())
+        {
+            if status.conflict_program.is_none() {
+                let allow_broad_block = report.authority_access_denied_10013 > 0
+                    || reason.starts_with("Local DNS access");
+                status.conflict_program = crate::wfp::detect_port_53_blocker(allow_broad_block);
+            }
+            if status.conflict_program.is_some()
+                && reason.starts_with("Direct DNS access on port 53 is ")
+            {
+                reason = "Local DNS access on port 53 is blocked";
+            }
+            status.startup_trace = Some(trace);
+            return Err(reason.into());
+        }
+    }
+    #[cfg(windows)]
+    if persistent && port == crate::wfp::DNS_PORT {
+        crate::wfp::ensure(&paths.unbound())?;
+    }
     if persistent && intent.manage_system_dns {
         inspector.invalidate();
     }
     let strict_claim = persistent && intent.manage_system_dns && intent.relay.is_some();
     if strict_claim {
-        os::ensure_dns_port_available(paths, port)?;
+        if let Err(error) = os::ensure_dns_port_available(paths, port) {
+            status.conflict_program = os::program_name_from_conflict_message(&error);
+            return Err(error);
+        }
         beat(paths, status);
         status.system_dns_changed = false;
         status.system_dns_changed = activation_confirmed(&os::network(paths, "activate")?);
     }
-    let mut child = Engine::launch(paths, port, doh, root.map(|r| r.zone.as_path()), lan)?;
+    let mut child = match Engine::launch(paths, port, doh, root.map(|r| r.zone.as_path()), lan) {
+        Ok(child) => child,
+        Err(error) => {
+            if status.conflict_program.is_none() {
+                status.conflict_program = os::program_name_from_conflict_message(&error);
+            }
+            if strict_claim && status.system_dns_changed {
+                let _ = stop_network_and_wfp(paths, status, inspector);
+            }
+            #[cfg(windows)]
+            if persistent && !status.system_dns_changed {
+                let _ = crate::wfp::remove();
+            }
+            return Err(error);
+        }
+    };
     beat(paths, status);
     if let Err(error) = child.ready(paths, port, root.map(|r| r.meta.serial), persistent, &mut || {
-        beat(paths, status)
+        beat(paths, status);
+        ipc.poll(paths, status, inspector)
     }) {
+        if error != "Resolver startup cancelled" && child.child.exited() == Ok(false) {
+            beat(paths, status);
+            diagnose_local(paths, port, &mut child, status);
+        }
+        child.trace.third_party_loopback_dns = Some(third_party_loopback.is_some());
+        child.trace.unbound_error = *child.startup_error.lock().unwrap_or_else(|error| error.into_inner());
+        let local_blocked = child.trace.local_canary_tcp == Some(Observation::AccessDenied)
+            || (child.trace.local_canary == Some(Observation::Timeout)
+                && child.trace.udp_listener == Some(crate::startup_diagnostics::Listener::Engine)
+                && child.trace.udp_query_delta == Some(0));
+        status.startup_trace = Some(child.trace);
         child.stop(paths);
+        if strict_claim && status.system_dns_changed {
+            let _ = stop_network_and_wfp(paths, status, inspector);
+        }
+        #[cfg(windows)]
+        if persistent && !status.system_dns_changed {
+            let _ = crate::wfp::remove();
+        }
+        if error != "Resolver startup cancelled" && local_blocked {
+            if status.conflict_program.is_none() {
+                status.conflict_program = crate::wfp::detect_port_53_blocker(true);
+            }
+            return Err("Local DNS access on port 53 is blocked".into());
+        }
         return Err(error);
     }
     // Read intent again after readiness: Quit/SCM stop or explicit network
@@ -683,14 +1006,22 @@ fn start_engine(
         || !session_enabled(current_prefs.enabled, persistent, crate::ui_session::alive())
     {
         child.stop(paths);
+        #[cfg(windows)]
+        if persistent && !status.system_dns_changed {
+            let _ = crate::wfp::remove();
+        }
         return Err("Resolver startup cancelled".into());
     }
+    status.conflict_program = None;
+    status.conflict_dns = None;
     status.resolution_mode = if current_prefs.relay.is_some() { "relay" } else { "direct" }.into();
     status.fallback_label = current_prefs.relay.as_ref().map(|r| r.label().into());
     if persistent && current_prefs.manage_system_dns && !strict_claim {
         beat(paths, status);
         status.system_dns_changed = os::network(paths, "activate")
             .is_ok_and(|receipt| activation_confirmed(&receipt));
+        inspector.invalidate();
+        inspector.refresh(paths);
     }
     if persistent {
         // A rule the host firewall refuses only costs LAN sharing.
@@ -758,6 +1089,7 @@ pub fn run(
     let _lock = crate::Lock::acquire(paths)?;
     signals();
     let server = Server::bind(paths, hint, owner)?;
+    let mut startup_ipc = StartupIpc { server: &server, owner, pending: None };
     let control_port = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| e.to_string())?
         .local_addr()
@@ -790,6 +1122,9 @@ pub fn run(
     let mut failures = 0;
     let mut engine_exits: Vec<u64> = Vec::new();
     let mut inspector = Inspector::default();
+    if persistent {
+        inspector.refresh(paths);
+    }
     let mut shutdown_cleaned = false;
     let mut last_lan_check = Instant::now();
     let mut last_wall = now();
@@ -836,28 +1171,22 @@ pub fn run(
                     preferences::save(paths, value)?;
                 }
             }
-            // Windows/Linux keep the explicit localhost DNS policy at stop.
-            // The engine stops even if local-sharing cleanup fails.
-            let restored = if persistent && !shutdown_cleaned {
-                beat(paths, &mut status);
-                os::network(paths, "stop").map(|receipt| {
-                    if receipt["dns_kept"] == false {
-                        status.system_dns_changed = false;
-                    }
-                })
-            } else {
-                Ok(())
-            };
             if let Some(child) = engine.take() {
                 child.stop(paths);
             }
+            // Restore previous system DNS and close LAN firewall rules on stop.
+            let restored = if persistent && !shutdown_cleaned {
+                stop_network_and_wfp(paths, &mut status, &mut inspector)
+            } else {
+                Ok(())
+            };
             status.running = false;
             status.root_in_use = false;
             status.updated_at = time;
             if let Err(error) = &restored {
                 status.phase = "error".into();
                 status.message =
-                    format!("Stopped; local-sharing cleanup failed: {error}. DNS still points to this computer");
+                    format!("Stopped; network restoration failed: {error}. DNS may still point to this computer");
             }
             write_status(paths, &status)?;
             // A missing UI must not create a restart loop with no app open.
@@ -886,7 +1215,7 @@ pub fn run(
             inspector.invalidate();
         }
         if reconnecting { inspector.invalidate(); }
-        if (persistent || prefs.share_lan) && engine.is_some() && !reconnecting {
+        if (persistent || prefs.share_lan) && !reconnecting {
             inspector.refresh(paths);
         }
         if reconnecting {
@@ -904,7 +1233,7 @@ pub fn run(
             let current = active.as_ref().filter(|r| now() + 5 < r.meta.expires_at);
             status.root_in_use = current.is_some();
             beat(paths, &mut status);
-            match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector) {
+            match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector, &mut startup_ipc) {
                 Ok(child) => {
                     last_lan_check = Instant::now();
                     engine = Some(child);
@@ -936,7 +1265,7 @@ pub fn run(
             status.root = active.as_ref().map(|r| r.meta.clone());
             status.root_in_use = false;
             beat(paths, &mut status);
-            match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector) {
+            match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector, &mut startup_ipc) {
                 Ok(child) => {
                     last_lan_check = Instant::now();
                     engine = Some(child);
@@ -960,7 +1289,19 @@ pub fn run(
                     status.running = false;
                     status.clock_wrong = error == CLOCK_ERROR;
                     status.phase = "error".into();
-                    status.message = error;
+                    status.message = error.clone();
+                    if is_startup_refusal(&error) && !status.system_dns_changed {
+                        if let Ok(mut value) = preferences::load(paths) {
+                            if value.enabled {
+                                value.enabled = false;
+                                let _ = preferences::save(paths, value);
+                            }
+                        }
+                        #[cfg(windows)]
+                        if persistent {
+                            let _ = crate::wfp::remove();
+                        }
+                    }
                 }
             }
         }
@@ -1040,7 +1381,7 @@ pub fn run(
                 }
             }
         }
-        if let Some((stream, request)) = server.accept()? {
+        if let Some((stream, request)) = startup_ipc.next()? {
             let reply: Result<Value> = (|| {
                 let attaching = matches!(request, Request::Attach { .. });
                 match request {
@@ -1061,12 +1402,11 @@ pub fn run(
                                 status.phase = "paused".into();
                                 status.message = "DNS paused".into();
                                 if persistent {
-                                    let receipt = os::network(paths, "stop")?;
-                                    if receipt["dns_kept"] == false {
-                                        status.system_dns_changed = false;
-                                    }
+                                    stop_network_and_wfp(paths, &mut status, &mut inspector)?;
                                 }
                             } else if engine.is_none() {
+                                status.conflict_program = None;
+                                status.conflict_dns = None;
                                 next_start = 0;
                                 next_refresh = 0;
                                 status.phase = "starting".into();
@@ -1075,12 +1415,13 @@ pub fn run(
                         }
                     }
                     Request::Shutdown => {
+                        if let Some(child) = engine.take() {
+                            child.stop(paths);
+                        }
+                        status.running = false;
+                        status.root_in_use = false;
                         if persistent {
-                            beat(paths, &mut status);
-                            let receipt = os::network(paths, "stop")?;
-                            if receipt["dns_kept"] == false {
-                                status.system_dns_changed = false;
-                            }
+                            stop_network_and_wfp(paths, &mut status, &mut inspector)?;
                         }
                         let mut value = preferences::load(paths)?;
                         value.enabled = false;
@@ -1101,17 +1442,15 @@ pub fn run(
                         return serde_json::to_value(crate::filtering::check(&domain)?)
                             .map_err(|e| e.to_string());
                     }
-                    Request::Certificate => {
-                        return Ok(
-                            json!({"ca_pem":String::from_utf8_lossy(&read_bounded(&paths.state.join("tls/ca.pem"),65536)?),"server_pem":String::from_utf8_lossy(&read_bounded(&paths.state.join("tls/server.pem"),65536)?)}),
-                        )
-                    }
+                    Request::Certificate => return certificate_view(paths),
                     Request::ClearActivity => activity::clear(),
                     Request::RefreshRoot => next_refresh = 0,
                     Request::Start => {
                         let mut value = preferences::load(paths)?;
                         value.enabled = true;
                         preferences::save(paths, value)?;
+                        status.conflict_program = None;
+                        status.conflict_dns = None;
                         next_start = 0;
                         next_refresh = 0;
                         if engine.is_none() {
@@ -1119,22 +1458,19 @@ pub fn run(
                         }
                     }
                     Request::Stop => {
-                        inspector.invalidate();
-                        if persistent {
-                            beat(paths, &mut status);
-                            let receipt = os::network(paths, "stop")?;
-                            if receipt["dns_kept"] == false {
-                                status.system_dns_changed = false;
-                            }
+                        if let Some(child) = engine.take() {
+                            child.stop(paths);
                         }
                         let mut value = preferences::load(paths)?;
                         value.enabled = false;
                         preferences::save(paths, value)?;
-                        if let Some(child) = engine.take() {
-                            child.stop(paths);
-                        }
                         status.running = false;
                         status.root_in_use = false;
+                        if persistent {
+                            stop_network_and_wfp(paths, &mut status, &mut inspector)?;
+                        } else {
+                            inspector.invalidate();
+                        }
                         status.phase = "paused".into();
                         status.message = "DNS paused".into();
                     }
@@ -1442,7 +1778,7 @@ pub fn run(
                 let current = active.as_ref().filter(|r| now() + 5 < r.meta.expires_at);
                 status.root_in_use = current.is_some();
                 beat(paths, &mut status);
-                match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector) {
+                match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector, &mut startup_ipc) {
                     Ok(child) => {
                         last_lan_check = Instant::now();
                         recursive_health.engine_changed();
@@ -1477,6 +1813,57 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canary_uses_only_loopback_without_recursion_or_dnssec() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut buffer = [0; 512];
+            for address in [53, 54] {
+                let (size, peer) = socket.recv_from(&mut buffer).unwrap();
+                let mut packet = buffer[..size].to_vec();
+                assert_eq!(&packet[2..12], &[0,0,0,1,0,0,0,0,0,0]);
+                assert_eq!(&packet[12..], b"\x06health\x0ddns-personnel\x04test\0\0\x01\0\x01");
+                packet[2] = 0x80;
+                packet[7] = 1;
+                packet.extend([0xc0,12,0,1,0,1,0,0,0,0,0,4,127,0,0,address]);
+                socket.send_to(&packet, peer).unwrap();
+            }
+        });
+        assert_eq!(local_canary(port, false, &mut None), Observation::ExpectedAnswer);
+        assert_eq!(local_canary(port, false, &mut None), Observation::UnexpectedAnswer);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn local_diagnostics_distinguish_tcp_success_and_udp_silence() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _silent = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut size = [0; 2];
+            stream.read_exact(&mut size).unwrap();
+            let mut packet = vec![0; u16::from_be_bytes(size) as usize];
+            stream.read_exact(&mut packet).unwrap();
+            assert_eq!(packet, local_question("health.dns-personnel.test", "A").unwrap());
+            packet[2] = 0x80;
+            packet[7] = 1;
+            packet.extend([0xc0,12,0,1,0,1,0,0,0,0,0,4,127,0,0,53]);
+            stream.write_all(&(packet.len() as u16).to_be_bytes()).unwrap();
+            stream.write_all(&packet).unwrap();
+        });
+        let mut stage = None;
+        assert_eq!(local_canary(port, false, &mut stage), Observation::Timeout);
+        assert_eq!(stage, Some(Stage::Receive));
+        assert_eq!(local_canary(port, true, &mut stage), Observation::ExpectedAnswer);
+        assert_eq!(stage, None);
+        server.join().unwrap();
+        assert_eq!(query_counter("thread0.num.queries=1\r\ntotal.num.queries=42\r\n"), Some(42));
+        assert_eq!(query_counter("total.num.queries=unknown"), None);
+    }
 
     #[test]
     fn activation_does_not_claim_ignored_or_unconfirmed_dns_changes() {
@@ -1569,6 +1956,77 @@ mod tests {
         // change intent while readiness is running: the old snapshot is not authority.
         assert!(!startup_intent(&paths, false).unwrap());
         fs::remove_dir_all(paths.state.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn startup_block_classifier_separates_local_10013_isp_block_and_offline() {
+        use crate::network_diagnostics::{Probe, Report};
+        let make_probe = |name: &'static str, family: &'static str, transport: &'static str, error: Option<&str>| Probe {
+            scope: "authoritative",
+            target: "test".into(),
+            address: if family == "ipv4" { "192.5.6.30:53" } else { "[2001:503:a83e::2:30]:53" }.parse().unwrap(),
+            family,
+            transport,
+            name,
+            query_type: "DNSKEY",
+            recursion_desired: false,
+            checking_disabled: false,
+            elapsed_ms: 10,
+            response_received: false,
+            rcode: None,
+            authoritative: None,
+            truncated: None,
+            authenticated_data: None,
+            answer_types: vec![],
+            extended_errors: vec![],
+            error: error.map(str::to_owned),
+        };
+        let base_report = |probes: Vec<Probe>, denied: usize| Report {
+            authority_access_denied_10013: denied,
+            checked_at: 1,
+            elapsed_ms: 100,
+            probe_budget_ms: 3000,
+            direct_answers_dnssec_validated: false,
+            capabilities: vec![],
+            local_validation_difference: vec![],
+            local_policy_skipped: vec![],
+            probes,
+        };
+        // Didier's Windows case: IPv4 TCP 10013 + UDP timeout, IPv6 unreachable, 127.0.0.2 active.
+        let mut didier = Vec::new();
+        for name in [".", "com", "org"] {
+            didier.push(make_probe(name, "ipv4", "udp", Some("diagnostic UDP timeout")));
+            didier.push(make_probe(name, "ipv4", "tcp", Some("diagnostic socket access denied (os error 10013)")));
+            didier.push(make_probe(name, "ipv6", "udp", Some("diagnostic network unreachable")));
+            didier.push(make_probe(name, "ipv6", "tcp", Some("diagnostic network unreachable")));
+        }
+        let (reason, trace) = classify_authority_startup_block(&base_report(didier, 4), true).unwrap();
+        assert_eq!(reason, "Local DNS access on port 53 is blocked");
+        assert_eq!(trace.third_party_loopback_dns, Some(true));
+        assert!(is_startup_refusal(reason));
+
+        // ISP port 53 block: all IPv4 UDP+TCP time out, IPv6 unreachable.
+        let mut isp = Vec::new();
+        for name in [".", "com", "org"] {
+            isp.push(make_probe(name, "ipv4", "udp", Some("diagnostic UDP timeout")));
+            isp.push(make_probe(name, "ipv4", "tcp", Some("diagnostic TCP timeout")));
+            isp.push(make_probe(name, "ipv6", "udp", Some("diagnostic network unreachable")));
+            isp.push(make_probe(name, "ipv6", "tcp", Some("diagnostic network unreachable")));
+        }
+        let (reason, trace) = classify_authority_startup_block(&base_report(isp, 0), false).unwrap();
+        assert_eq!(reason, "Direct DNS access on port 53 is blocked or unreachable");
+        assert_eq!(trace.third_party_loopback_dns, Some(false));
+        assert!(is_startup_refusal(reason));
+
+        // Offline host: every probe is network unreachable -> not classified as ISP block.
+        let mut offline = Vec::new();
+        for name in [".", "com", "org"] {
+            for family in ["ipv4", "ipv6"] {
+                for transport in ["udp", "tcp"] {
+                    offline.push(make_probe(name, family, transport, Some("diagnostic network unreachable")));
+                }
+            }
+        }
+        assert!(classify_authority_startup_block(&base_report(offline, 0), false).is_none());
     }
     #[test]
     fn startup_does_not_accept_a_hash_consistent_but_unverified_or_expired_root_cache() {

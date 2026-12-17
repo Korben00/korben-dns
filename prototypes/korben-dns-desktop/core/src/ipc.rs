@@ -178,6 +178,7 @@ fn read_until(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> R
     }
     Ok(())
 }
+#[cfg(test)]
 fn read_frame(stream: &mut TcpStream, maximum: usize) -> Result<Vec<u8>> {
     read_frame_before(stream, maximum, Instant::now() + Duration::from_secs(40))
 }
@@ -470,8 +471,17 @@ pub fn client(hint: &Path, request: &Request) -> Result<serde_json::Value> {
         })
         .map_err(|e| e.to_string())?,
     )?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&read_frame(&mut stream, 262144)?).map_err(|e| e.to_string())?;
+    let reply_budget = if matches!(request, Request::Stop | Request::Shutdown) {
+        Duration::from_secs(100)
+    } else {
+        Duration::from_secs(40)
+    };
+    let value: serde_json::Value = serde_json::from_slice(&read_frame_before(
+        &mut stream,
+        262144,
+        Instant::now() + reply_budget,
+    )?)
+    .map_err(|e| e.to_string())?;
     if let Some(error) = value["error"].as_str() {
         return Err(error.to_owned());
     }

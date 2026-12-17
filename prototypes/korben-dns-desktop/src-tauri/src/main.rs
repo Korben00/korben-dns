@@ -43,6 +43,7 @@ static MUTATING: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static EXIT_ALLOWED: AtomicBool = AtomicBool::new(false);
 static SERVICE_ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LAST_RESTORE_CHECK: std::sync::Mutex<Option<service::RestoreCheck>> = std::sync::Mutex::new(None);
 struct ClipboardState(std::sync::Mutex<Option<arboard::Clipboard>>);
 type Result<T> = std::result::Result<T, String>;
 struct Operation;
@@ -125,6 +126,15 @@ fn snapshot_sync(app: &tauri::AppHandle) -> Value {
     with_app_settings(app, service::ui_info(response))
 }
 fn with_app_settings(app: &tauri::AppHandle, mut snapshot: Value) -> Value {
+    use korben_dns_core::startup_diagnostics::{observe, Failure};
+    static LAST_FAILURE: std::sync::Mutex<Option<Failure>> = std::sync::Mutex::new(None);
+    snapshot["startup_diagnostics"] = observe(&snapshot, &mut LAST_FAILURE.lock().unwrap_or_else(|error| error.into_inner()));
+    let mut check = LAST_RESTORE_CHECK.lock().unwrap_or_else(|error| error.into_inner());
+    if snapshot["installed"] == false || snapshot["owner_matches"] == false || snapshot["status"]["running"] == true {
+        *check = None;
+    }
+    snapshot["startup_diagnostics"]["last_restore_check"] = json!(*check);
+    drop(check);
     snapshot["language"] = json!(if os::french(&os::current_language()) {
         "fr"
     } else {
@@ -252,6 +262,7 @@ async fn restore_network(app: tauri::AppHandle, quit_after: bool) -> Result<Valu
             return Err("This resolver belongs to another user".into());
         }
         SESSION_OPENED.store(true, Ordering::Release);
+        *LAST_RESTORE_CHECK.lock().unwrap_or_else(|error| error.into_inner()) = None;
         os::elevate(&executable(&app)?, &["restore-network".into()]).map_err(|error| {
             if error == korben_dns_core::STATE_ENTRY_BLOCKED {
                 error
@@ -259,8 +270,14 @@ async fn restore_network(app: tauri::AppHandle, quit_after: bool) -> Result<Valu
                 "RESTORE_FAILED".to_owned()
             }
         })?;
-        let network = os::network(&service::paths(), "inspect").map_err(|_| "RESTORE_UNCONFIRMED".to_owned())?;
-        if !service::network_restored(&network) {
+        let check = os::network(&service::paths(), "inspect")
+            .map(|network| service::restore_check(&network))
+            .unwrap_or(service::RestoreCheck::InspectionFailed);
+        *LAST_RESTORE_CHECK.lock().unwrap_or_else(|error| error.into_inner()) = Some(check);
+        if matches!(check, service::RestoreCheck::LoopbackServer | service::RestoreCheck::LocalDefault) {
+            return Err("RESTORE_LOCAL_DNS".into());
+        }
+        if check != service::RestoreCheck::Confirmed {
             return Err("RESTORE_UNCONFIRMED".into());
         }
         if quit_after {
@@ -299,7 +316,7 @@ fn autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool> {
     Ok(enabled)
 }
 #[tauri::command]
-async fn export_diagnostics(app: tauri::AppHandle) -> Result<bool> {
+async fn export_diagnostics(app: tauri::AppHandle) -> Result<Value> {
     worker(move || {
         let _op = Operation::take()?;
         let snapshot = snapshot_sync(&app);
@@ -310,14 +327,16 @@ async fn export_diagnostics(app: tauri::AppHandle) -> Result<bool> {
         let port = snapshot["status"]["port"].as_u64()
             .and_then(|value| u16::try_from(value).ok()).filter(|port| *port != 0).unwrap_or(53);
         let mut report = korben_dns_core::network_diagnostics::summary(&snapshot, &snapshot["network"]);
-        report["authority_network"] = json!(korben_dns_core::network_diagnostics::capture(&service::paths(), port));
+        report["startup_diagnostics"] = snapshot["startup_diagnostics"].clone();
+        let network = korben_dns_core::network_diagnostics::capture(&service::paths(), port);
+        report["authority_network"] = json!(network);
         report["doh_trusted"] = json!(trusted);
         let file = app.dialog().file().set_file_name("KORBEN-DNS-diagnostic.json")
             .add_filter("JSON", &["json"]).blocking_save_file();
-        let Some(file) = file else { return Ok(false) };
+        let Some(file) = file else { return Ok(Value::Null) };
         let path = file.into_path().map_err(|error| error.to_string())?;
         korben_dns_core::atomic_write(&path, &serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?)?;
-        Ok(true)
+        Ok(json!({"authority_access_denied_10013":network.authority_access_denied_10013}))
     }).await
 }
 #[tauri::command]
@@ -337,9 +356,31 @@ async fn quit(app: tauri::AppHandle) -> Result<()> {
         }
         let _ = handle.emit("quit-intent", ());
         let _access = SERVICE_ACCESS.lock().unwrap_or_else(|error| error.into_inner());
-        if let Err(error) = service::shutdown_ui() {
-            QUITTING.store(false, Ordering::Release);
-            return Err(error);
+        let shutdown = service::shutdown_ui();
+        if let Err(error) = shutdown {
+            // If the service is already down or unreachable, only require an
+            // elevated recovery when KORBEN DNS's localhost DNS is still active.
+            let paths = service::paths();
+            let needs_restore = os::network(&paths, "inspect")
+                .map(|network| service::korben_dns_active(&network))
+                .unwrap_or(true);
+            if needs_restore {
+                if service::can_restore() {
+                    if let Err(restore_err) = executable(&handle)
+                        .and_then(|exe| os::elevate(&exe, &["restore-network".into()]))
+                    {
+                        QUITTING.store(false, Ordering::Release);
+                        return Err(if restore_err == korben_dns_core::STATE_ENTRY_BLOCKED {
+                            restore_err
+                        } else {
+                            "RESTORE_FAILED".to_owned()
+                        });
+                    }
+                } else {
+                    QUITTING.store(false, Ordering::Release);
+                    return Err(error);
+                }
+            }
         }
         EXIT_ALLOWED.store(true, Ordering::Release);
         handle.exit(0);
@@ -354,8 +395,10 @@ async fn quit(app: tauri::AppHandle) -> Result<()> {
 }
 fn request_quit(app: &tauri::AppHandle) {
     if QUITTING.load(Ordering::Acquire) { return; }
-    show(app, false);
-    let _ = app.emit("quit-requested", ());
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = quit(handle).await;
+    });
 }
 #[tauri::command]
 fn copy(value: String, state: tauri::State<'_, ClipboardState>) -> Result<()> {

@@ -1,4 +1,4 @@
-KORBEN DNS 0.8.22 — Apple Silicon / macOS 26.0+
+KORBEN DNS 0.8.29 — Apple Silicon / macOS 26.0+
 
 Code propre : PolyForm Noncommercial 1.0.0, usage non commercial.
 Unbound et les autres composants gardent leurs licences ; voir les notices de l’app.
@@ -19,6 +19,17 @@ forcée est détectée et rend aussi ces DNS. Si macOS arrête le service sans l
 service conserve localhost : changer alors les DNS dans Réglages Système → Réseau
 → votre connexion → Détails → DNS.
 Fermer la fenêtre des réglages laisse l’app dans la barre de menus.
+
+PORT 53 BLOQUÉ, VPN, PARE-FEU ET FAI
+La récursion directe a besoin du port DNS 53 (localement sur 127.0.0.1 / ::1 et
+en sortie UDP/TCP vers les autorités DNS). Trois situations peuvent l’empêcher :
+- Un autre programme utilise déjà le port 53 sur votre Mac.
+- Un VPN ou un pare-feu impose son propre DNS ou bloque le port 53 (ce réglage
+  se gère dans le VPN ; certains VPN acceptent 127.0.0.1 en DNS personnalisé).
+- Votre fournisseur d’accès Internet ou votre réseau bloque le port 53 sortant
+  (box restrictive, Wi-Fi public, réseau mobile ou d’entreprise).
+Sur macOS, le secours DNS over TLS (port 853) décrit ci-dessous reste disponible
+en option lorsque le réseau bloque le port 53.
 
 RÉSEAU QUI IMPOSE SON DNS
 Certains réseaux répondent eux-mêmes à toute requête DNS et refusent la

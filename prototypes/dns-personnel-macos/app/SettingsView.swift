@@ -647,7 +647,9 @@ struct SettingsView: View {
                     }
                 }
             }
-            relaySettings
+            if model.relayOfficialAvailable == true || model.prefs.relay != nil || model.activeRelayLabel != nil {
+                relaySettings
+            }
             fallbackSettings
             SettingsCard(L("Démarrage")) {
                 SettingsToggle(title: L("Ouvrir à la connexion"), detail: L("Ouvre KORBEN DNS dans la barre de menus après la connexion à votre session."), isOn: Binding(get: { model.loginEnabled }, set: { model.setLoginEnabled($0) })).disabled(model.busy)

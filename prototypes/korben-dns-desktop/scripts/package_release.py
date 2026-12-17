@@ -20,11 +20,21 @@ Ouvre KORBEN DNS, puis clique sur le gros bouton pour activer le DNS.
 Accepte la demande d’administration de ton système. L’indicateur orange signifie
 que le démarrage est en cours ; le bleu confirme que le service est prêt.
 « Tester la connexion » vérifie que le DNS du système utilise bien l’application.
-Quitter arrête le moteur, la garde et le contrôleur. Localhost reste configuré :
-aucun retour automatique aux anciens DNS. Change les DNS manuellement pour
-utiliser un autre résolveur. Fermer une fenêtre laisse l’app dans la zone de
-notification. Général propose Ouvrir à la connexion et, séparément, Activer le
-DNS à l’ouverture (active ou en pause, à la prochaine ouverture).
+Désactiver le DNS ou quitter l’application arrête le moteur et rétablit
+automatiquement les DNS précédents du réseau. Une restauration manuelle de
+secours reste disponible dans Aide et à propos en cas d’incident. Fermer une
+fenêtre laisse l’app dans la zone de notification. Général propose Ouvrir à la
+connexion et, séparément, Activer le DNS à l’ouverture (active ou en pause, à
+la prochaine ouverture).
+
+FR — Port 53 bloqué, VPN, pare-feu ou FAI
+La récursion directe a besoin du port DNS 53 (localement et en sortie UDP/TCP).
+KORBEN DNS refuse de démarrer sans modifier tes DNS si un autre programme
+utilise déjà le port 53, si un VPN ou un pare-feu bloque le port 53 (par exemple
+une protection anti-fuite DNS / Kill Switch sous Windows, identifiée directement
+dans l’application ; KORBEN DNS ne contourne jamais le pare-feu d’un VPN), ou si
+ton fournisseur d’accès Internet / réseau bloque le port 53 sortant. Sur les VPN
+compatibles, tu peux essayer de renseigner 127.0.0.1 comme DNS personnalisé.
 
 Le partage sur le réseau local est facultatif et fermé par défaut. Les domaines
 privés et l’activité temporaire sont accessibles par la roue des réglages.
@@ -39,11 +49,19 @@ Si le navigateur impose un fournisseur DNS, choisis le DNS du système.
 EN — First use
 Open KORBEN DNS and press the large button to enable DNS. Approve the system
 administrator prompt. Orange means starting; blue confirms the service is ready.
-“Test connection” checks the system DNS path. Quit stops the engine, guard and
-controller. Localhost stays configured: no previous DNS is restored automatically.
-Change network DNS manually to use another resolver. Closing a window keeps the
-app in the tray. General offers Open at login and, separately, Enable DNS when
-the app opens (active or paused, at the next launch).
+“Test connection” checks the system DNS path. Disabling DNS or quitting stops
+the engine and automatically restores your previous network DNS settings. A
+manual recovery button remains available under Help & About if needed. Closing
+a window keeps the app in the tray. General offers Open at login and,
+separately, Enable DNS when the app opens (active or paused, at the next launch).
+
+EN — Blocked port 53, VPN, firewall or ISP
+Direct recursion requires DNS port 53 (locally and outbound UDP/TCP). KORBEN
+DNS refuses to start without changing your DNS if another program already uses
+port 53, if a VPN or firewall locks port 53 (for example a Windows VPN DNS leak
+protection or kill switch, which the app detects and names locally; KORBEN DNS
+never bypasses a VPN firewall), or if your ISP or network blocks outbound port
+53. On compatible VPNs, you can try setting 127.0.0.1 as a custom DNS server.
 
 LAN sharing is optional and off by default. Settings contain private domains and
 temporary activity. Settings → Filters lets you add AdGuard DNS or a direct

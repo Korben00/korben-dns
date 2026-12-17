@@ -160,7 +160,7 @@ pub fn network(paths: &Paths, action: &str) -> Result<Value> {
     let text = if action == "inspect" && !privileged() {
         unprivileged_output(&mut command, paths, 20)?
     } else {
-        let timeout = if cfg!(windows) && action == "restore" { 90 } else { 20 };
+        let timeout = if cfg!(windows) && matches!(action, "restore" | "stop") { 90 } else { 20 };
         capture(&mut command, paths, timeout)?
     };
     serde_json::from_str(&text).map_err(|error| format!("Network helper: {error}"))
@@ -480,12 +480,191 @@ pub fn trusted_der(paths: &Paths) -> Result<Vec<u8>> {
     let _ = std::fs::remove_file(file);
     Ok(der)
 }
+pub fn sanitize_program_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    let without_ext = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base)
+        .trim();
+    if without_ext.is_empty() || without_ext.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    let clean: String = without_ext
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let clean = clean.trim().to_owned();
+    (!clean.is_empty()).then_some(clean)
+}
+
+pub fn program_name_from_conflict_message(message: &str) -> Option<String> {
+    if !message.starts_with("Port ") {
+        return None;
+    }
+    let open = message.rfind('(')?;
+    let close = message.rfind(')')?;
+    if close <= open + 1 {
+        return None;
+    }
+    sanitize_program_name(&message[open + 1..close])
+}
+
+pub fn parse_proc_net_endpoint(hex_addr: &str, ipv6: bool) -> Option<(std::net::IpAddr, u16)> {
+    let (ip_hex, port_hex) = hex_addr.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    if !ipv6 {
+        if ip_hex.len() != 8 {
+            return None;
+        }
+        let raw = u32::from_str_radix(ip_hex, 16).ok()?;
+        let ip = std::net::Ipv4Addr::from(raw.to_ne_bytes());
+        Some((std::net::IpAddr::V4(ip), port))
+    } else {
+        if ip_hex.len() != 32 {
+            return None;
+        }
+        let mut octets = [0u8; 16];
+        for word in 0..4 {
+            let chunk = &ip_hex[word * 8..(word + 1) * 8];
+            let raw = u32::from_str_radix(chunk, 16).ok()?;
+            octets[word * 4..(word + 1) * 4].copy_from_slice(&raw.to_ne_bytes());
+        }
+        Some((std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)), port))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_for_inode(target_inode: &str) -> Option<(u32, Option<String>, Option<std::path::PathBuf>)> {
+    let needle = format!("socket:[{target_inode}]");
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = std::fs::read_dir(fd_dir) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if std::fs::read_link(fd.path())
+                .ok()
+                .is_some_and(|link| link.to_string_lossy() == needle)
+            {
+                let exe = std::fs::read_link(entry.path().join("exe")).ok();
+                let comm = std::fs::read_to_string(entry.path().join("comm"))
+                    .ok()
+                    .and_then(|raw| sanitize_program_name(&raw));
+                let program = comm.or_else(|| {
+                    exe.as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| sanitize_program_name(&n.to_string_lossy()))
+                });
+                return Some((pid, program, exe));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_find_port_owner(
+    port: u16,
+    target: Option<std::net::IpAddr>,
+    expected_image: Option<&Path>,
+) -> Option<(&'static str, std::net::IpAddr, u32, Option<String>)> {
+    let expected = expected_image.map(|p| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let tables: [(&str, &str, bool, bool); 4] = [
+        ("/proc/net/udp", "UDP", false, false),
+        ("/proc/net/udp6", "UDP", true, false),
+        ("/proc/net/tcp", "TCP", false, true),
+        ("/proc/net/tcp6", "TCP", true, true),
+    ];
+    for (path, proto, ipv6, tcp_only_listen) in tables {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in content.lines().skip(1) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.len() <= 9 {
+                continue;
+            }
+            // TCP LISTEN state is "0A".
+            if tcp_only_listen && !fields[3].eq_ignore_ascii_case("0A") {
+                continue;
+            }
+            let Some((ip, local_port)) = parse_proc_net_endpoint(fields[1], ipv6) else {
+                continue;
+            };
+            let matches = match target {
+                Some(want) => {
+                    local_port == port
+                        && (ip.to_canonical() == want.to_canonical() || ip.is_unspecified())
+                }
+                None => crate::wfp::conflicts_with_local_dns(ip, local_port, port),
+            };
+            if !matches {
+                continue;
+            }
+            let inode = fields[9];
+            let Some((pid, program, exe)) = linux_pid_for_inode(inode) else {
+                return Some((proto, ip, 0, None));
+            };
+            if let (Some(ref want_exe), Some(ref actual_exe)) = (&expected, &exe) {
+                let actual = dunce::canonicalize(actual_exe).unwrap_or_else(|_| actual_exe.clone());
+                if &actual == want_exe {
+                    continue;
+                }
+            }
+            return Some((proto, ip, pid, program));
+        }
+    }
+    None
+}
+
+pub fn dns_program_on_address(target: std::net::IpAddr, port: u16) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::dns_program_on_address(target, port)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_find_port_owner(port, Some(target), None).and_then(|(_, _, _, program)| program)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (target, port);
+        None
+    }
+}
+
 pub fn ensure_dns_port_available(paths: &Paths, port: u16) -> Result<()> {
     #[cfg(windows)]
     {
         windows::ensure_port_free(port, &paths.unbound())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if let Some((proto, addr, pid, program)) =
+            linux_find_port_owner(port, None, Some(&paths.unbound()))
+        {
+            let name = program.unwrap_or_else(|| "unknown".into());
+            return Err(format!(
+                "Port {port} is already occupied on {proto} {addr}:{port} by PID {pid} ({name})"
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (paths, port);
         Ok(())
@@ -743,5 +922,40 @@ mod tests {
         assert!(WINDOWS_REGISTRY_MARKER_SDDL.contains("(A;CI;KA;;;SY)"));
         assert!(WINDOWS_REGISTRY_MARKER_SDDL.contains("(A;CI;KA;;;BA)"));
         assert!(WINDOWS_REGISTRY_MARKER_SDDL.contains("(A;CI;KR;;;BU)"));
+    }
+    #[test]
+    fn program_name_sanitization_and_proc_net_parsing() {
+        assert_eq!(
+            sanitize_program_name("C:\\Program Files\\AdGuard\\AdGuardSvc.exe"),
+            Some("AdGuardSvc".into())
+        );
+        assert_eq!(sanitize_program_name("/usr/sbin/dnsmasq"), Some("dnsmasq".into()));
+        assert_eq!(sanitize_program_name("Cloudflare WARP"), Some("Cloudflare WARP".into()));
+        assert_eq!(sanitize_program_name("unknown"), None);
+        assert_eq!(sanitize_program_name("   "), None);
+        assert_eq!(
+            program_name_from_conflict_message(
+                "Port 53 is already occupied on UDP 127.0.0.1:53 by PID 412 (C:\\Program Files\\NordVPN\\NordSec.exe)"
+            ),
+            Some("NordSec".into())
+        );
+        assert_eq!(
+            program_name_from_conflict_message(
+                "Port 53 is already occupied on TCP 127.0.0.1:53 by PID 99 (dnsmasq)"
+            ),
+            Some("dnsmasq".into())
+        );
+        assert_eq!(
+            parse_proc_net_endpoint("0100007F:0035", false),
+            Some((std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)), 53))
+        );
+        assert_eq!(
+            parse_proc_net_endpoint("0200007F:0035", false),
+            Some((std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)), 53))
+        );
+        assert_eq!(
+            parse_proc_net_endpoint("00000000000000000000000001000000:0035", true),
+            Some((std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 53))
+        );
     }
 }

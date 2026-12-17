@@ -1,6 +1,6 @@
 # Fiabilité de KORBEN DNS
 
-État des sources 0.8.18 au 12 décembre 2026, hors distribution. L’objectif est de
+État des sources 0.8.29 au 17 décembre 2026, hors distribution. L’objectif est de
 distinguer une panne du moteur, un chemin réseau indisponible et une mesure
 manquante. Une réponse sur un domaine ne garantit ni la résolution de tous les
 noms, ni le chemin suivi par un navigateur ou un VPN qui impose son DNS.
@@ -39,26 +39,38 @@ l’autorisation administrateur et l’arrêt peuvent donc toujours prendre du t
 
 ### Sortie et reprise Windows/Linux
 
-- **Pause, fermeture forcée, retrait du service ou sortie sans modification** :
-  pas de retour automatique aux anciens DNS. Si localhost reste configuré sans
-  moteur, les résolutions système peuvent échouer. Fermer la fenêtre masque l’app.
-- **Rétablir les DNS du réseau** : choix explicite depuis l’aide, l’accueil en
-  pause ou la boîte de sortie. L’opération requiert l’autorisation administrateur.
-  Elle attend la libération du verrou du contrôleur et enregistre la pause avant
-  d’appliquer la sauvegarde. Les requêtes confiées au réseau perdent les
-  protections de KORBEN DNS. Le réglage du prochain lancement ne change pas.
+- **Désactivation et sortie (`Quitter`)** : le service arrête Unbound, retire les
+  règles de partage local (et les filtres WFP sous Windows) et **rétablit
+  automatiquement les DNS précédents du réseau**, sans boîte de choix supplémentaire.
+  Fermer la fenêtre masque l’app dans la zone de notification.
+- **Rétablir les DNS du réseau (secours)** : reste disponible dans *Aide et à propos*
+  (et sur l’accueil uniquement si le service est indisponible alors que localhost
+  est encore configuré). L’opération requiert l’autorisation administrateur.
+- **Refus de démarrage si le port 53 est indisponible** : avant de modifier les DNS
+  du système, le contrôleur vérifie que le port 53 local est libre, qu’aucun filtre
+  local (`10013`) ou proxy DNS tiers (`127.0.0.2`, `127.0.2.2`, etc.) ne bloque
+  l’accès, et que les autorités DNS répondent sur le port 53. Sur Windows, le
+  contrôleur interroge la table WFP en lecture seule (`FwpmFilterEnum0` /
+  `FwpmProviderGetByKey0`) pour identifier localement un filtre noyau tiers
+  bloquant le port 53 (en donnant priorité aux filtres `BLOCK` explicites sur le
+  port 53 / DNS avant les filtres `ALE_AUTH_CONNECT` plus larges). En cas de
+  blocage, le démarrage est refusé sans modifier les DNS du PC et l’interface
+  explique la cause (FAI/réseau ou programme tiers identifié localement, jamais
+  exporté dans le fichier de diagnostic). KORBEN DNS ne contourne et ne supprime
+  jamais les règles pare-feu ou WFP d’un logiciel tiers.
 - Windows et NetworkManager conservent les DNS modifiés depuis la prise en charge.
   La restauration relit les écritures. NetworkManager conserve la réapplication
-  à terminer et vérifie l’UUID du profil actif. `systemd-resolved` vérifie les
+  à terminer et vérifie l’UUID du profil actif. Sur Linux, lorsque NetworkManager
+  est actif mais laisse les interfaces physiques en état `unmanaged` (cas fréquent
+  sur Ubuntu 24.04 avec `netplan`/`systemd-networkd`), l’auxiliaire bascule
+  automatiquement vers `systemd-resolved`. `systemd-resolved` vérifie les
   valeurs par lien et ne retire que la politique dont le contenu est reconnu.
   En cas d’échec de ces écritures, la sauvegarde reste disponible pour réessayer.
 - L’interface vérifie ensuite la route par une nouvelle lecture, **sans le cache**.
-  Pas de fermeture automatique sur une lecture absente, une liste vide, un mélange
-  avec localhost ou un autre résolveur de boucle locale. À ce stade les réglages
-  peuvent déjà être restaurés et la sauvegarde consommée. Un VPN, un bail DHCP
-  tardif ou une politique globale `systemd-resolved` encore chargée peuvent demander
-  une vérification manuelle. Aucune relance forcée du gestionnaire réseau. Une
-  configuration confirmée ne prouve pas qu’un serveur répond effectivement.
+  Pas de confirmation sur une lecture absente, une liste vide ou la persistance de
+  `127.0.0.1` / `::1` (`127.0.0.53` sous Linux). Un autre résolveur loopback tiers
+  préexistant (`127.0.0.2`, `127.0.2.2` Cloudflare WARP) ne bloque plus la validation
+  de la restauration.
 
 ### Confidentialité des exports
 
@@ -68,6 +80,35 @@ ne recopie ni préférences, ni activité, ni adresses des DNS configurés, ni n
 d’interfaces, ni messages libres du contrôleur. Les cibles des sondes, les heures,
 le PID et la génération du moteur peuvent rester visibles. Le rapport n’est pas
 anonyme. Il est enregistré localement, pas transmis automatiquement.
+
+Sous Windows et Linux, `startup_diagnostics` distingue l’erreur de communication
+actuelle (`service_error`) du dernier échec moteur observé par l’application
+(`last_engine_failure`, code fermé et heure du statut). Ce dernier reste en mémoire
+pendant une nouvelle tentative, une indisponibilité du service, une pause ou un arrêt
+du moteur. Il disparaît au démarrage réussi, au retrait du service, au changement de
+propriétaire ou à la fermeture de l’application. `last_restore_check` décrit le dernier
+contrôle après restauration, sans adresse. Sous Windows, `local_default: false` peut
+coexister avec `loopback_server` si la liste mélange DNS distants et locaux. `local_port_53_in_use`
+signale un conflit local constaté. `authority_network.authority_access_denied_10013`
+compte uniquement les sondes directes refusées par Windows, pas les délais dépassés
+ni les sondes locales. Ce constat ne désigne ni un logiciel ni la cause du démarrage raté.
+
+Sous Windows, `engine_local_service` indique si le processus du moteur appartient
+à LocalService et `wfp_rules_verified` si les règles KORBEN DNS ont pu être vérifiées
+avant l’arrêt du moteur. Ces contrôles ne permettent pas d’attribuer un refus à un filtre.
+Un refus TCP local pendant la connexion au moteur en écoute est signalé séparément
+d’un dépassement du délai de réponse du contrôleur (`control_timeout`).
+
+`last_engine_failure.trace` décrit la dernière tentative de vérification avant arrêt :
+commande de contrôle, présence et série de la zone, réponse SOA (RCODE, AD, série).
+`local_canary` vérifie uniquement la réponse locale fixe de `health.dns-personnel.test`
+en UDP et `local_canary_tcp` en TCP, sans récursion ni DNSSEC, avant l’arrêt du moteur
+encore vivant. `root_io`, `udp_io` et `tcp_io` situent les erreurs d’échange. Sous Windows,
+`udp_listener` et `tcp_listener` comparent les sockets IPv4 locales ou génériques au PID
+du moteur sans exporter ce PID. `udp_query_delta` et `tcp_query_delta` mesurent les variations
+du compteur global d’Unbound pendant chaque sonde (trafic concurrent possible). Une réponse
+correcte ne valide pas la racine. `unbound_error` est une catégorie issue de stderr,
+jamais la ligne brute. Une valeur nulle indique une observation non disponible.
 
 Sur macOS l’aperçu permet de relire le fichier. Le dernier test conserve ses dates,
 son code de réponse et son contexte de validité, sans le nom saisi ni le libellé

@@ -12,16 +12,16 @@ class NetworkTests(unittest.TestCase):
   self.tmp=tempfile.TemporaryDirectory();self.state=Path(self.tmp.name);self.dns={'eth0':['192.168.1.1']};self.domains={'eth0':['lan']};self.defaults={'eth0':['yes']};self.writes=[]
   self.pin=patch.object(network,'RESOLVED_PIN',self.state/'resolved.conf');self.pin.start()
  def tearDown(self):self.pin.stop();self.tmp.cleanup()
- def test_stop_keeps_dns_snapshot_and_persistent_policy(self):
+ def test_stop_restores_dns_snapshot_and_persistent_policy(self):
   sysctl=self.state/'ip_unprivileged_port_start';sysctl.write_text('1024\n')
   with self.ctx(),patch.object(network,'UNPRIVILEGED_PORT_START',sysctl):
    network.activate(self.state)
-   before=(self.state/'network.json').read_bytes()
-   receipt=network.stop(self.state)
-   assert receipt=={'stopped':True,'dns_kept':True}
    assert self.dns['eth0']==network.LOCAL
-   assert (self.state/'network.json').read_bytes()==before
-   assert network.RESOLVED_PIN.read_text()==network.RESOLVED_POLICY
+   receipt=network.stop(self.state)
+   assert receipt=={'stopped':True,'dns_kept':False,'restored':True}
+   assert self.dns['eth0']==['192.168.1.1']
+   assert not (self.state/'network.json').exists()
+   assert not network.RESOLVED_PIN.exists()
  def test_stop_restores_dns_when_unprivileged_port_start_exposes_port_53(self):
   assert network.parse_unprivileged_port_start('0\n')==0
   assert network.parse_unprivileged_port_start('53\n')==53
@@ -208,4 +208,20 @@ class NetworkManagerTests(unittest.TestCase):
   (self.state/'network.json').write_text('{"provider":"resolvconf","records":[]}')
   with self.ctx():network.activate(self.state)
   assert json.loads((self.state/'network.json').read_text())['provider']=='resolvconf';assert self.profiles[self.UUID]['ipv4.dns']==''
+ def test_unmanaged_network_manager_links_fall_back_to_systemd_resolved(self):
+  dns={'ens160':['172.16.214.2','1.1.1.1']};domains={'ens160':[]};defaults={'ens160':['yes']}
+  self.device={'ens160':''}
+  def run_hybrid(*args,**kw):
+   if args[0]=='resolvectl':
+    _,kind,name,*values=args;{'dns':dns,'domain':domains,'default-route':defaults}[kind][name]=[v for v in values if v];return ''
+   return self.fake_run(*args,**kw)
+  with self.ctx(),patch.object(network,'run',run_hybrid),patch.object(network.shutil,'which',lambda k:'/usr/bin/'+k if k in('nmcli','resolvectl') else None),patch.object(network,'link_values',lambda k,**kw:{'dns':dns,'domain':domains,'default-route':defaults}[k]):
+   receipt=network.activate(self.state)
+   assert receipt=={'applied':True,'changed':True}
+   assert json.loads((self.state/'network.json').read_text())['provider']=='resolved'
+   assert dns['ens160']==network.LOCAL
+   stop_receipt=network.stop(self.state)
+   assert stop_receipt['restored'] is True and stop_receipt['dns_kept'] is False
+   assert dns['ens160']==['172.16.214.2','1.1.1.1']
+   assert not (self.state/'network.json').exists()
 if __name__=='__main__':unittest.main()

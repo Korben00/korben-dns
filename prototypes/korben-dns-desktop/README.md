@@ -1,6 +1,6 @@
 # KORBEN DNS — Windows et Linux
 
-Portage de l’application macOS vers Windows et Linux, version 0.8.22. L’interface
+Portage de l’application macOS vers Windows et Linux, version 0.8.29. L’interface
 est construite avec Tauri 2 et les composants sensibles restent dans un service
 Rust séparé. Le moteur Unbound, la validation de la racine, les zones privées et
 l’observation temporaire reprennent les mêmes règles que la version macOS.
@@ -27,11 +27,24 @@ contrôles TLS. Une panne de ce téléchargement ne coupe pas un moteur fonction
 Cela évite notamment qu’une installation déjà configurée sur localhost attende
 un contrôle de révocation de certificat qui a lui-même besoin de DNS.
 
+La 0.8.29 généralise la **restauration automatique des DNS du réseau à la
+désactivation et à la fermeture (`Quitter`)** sur Windows et Linux, affiche
+dynamiquement le **DNS actuel** (`Current DNS`) réellement configuré sur la
+machine, et **refuse de démarrer sans toucher aux DNS du système** si le port
+DNS 53 est occupé, bloqué par un filtre local (`10013`) ou bloqué par le FAI /
+réseau. Sur Windows, le service interroge la table WFP en lecture seule pour
+nommer localement le filtre ou programme responsable (par exemple *NordVPN DNS
+Leak Protection*), sans jamais exporter ce nom dans les diagnostics ni contourner
+le pare-feu d’un VPN. Sur Linux, lorsque `NetworkManager` est actif mais laisse
+les cartes physiques `unmanaged` (cas fréquent sous Ubuntu 24.04 avec `netplan` /
+`systemd-networkd`), l’auxiliaire bascule automatiquement sur `systemd-resolved`.
+Les réglages de relais HTTPS restent masqués dans l’interface tant qu’aucun
+relais officiel n’est disponible.
+
 La 0.8.12 partage la vérification allégée des grosses listes de filtrage. Le
-secours DNS over TLS et la restauration automatique des DNS réseau ajoutés à
-macOS ne sont pas encore utilisés par ces services Windows/Linux. Les types de
-préférences sont compilés en commun ; cela ne constitue pas une prise en charge
-fonctionnelle. La restauration reste un choix explicite, décrit ci-dessous.
+secours DNS over TLS ajouté à macOS n’est pas proposé sur Windows et Linux. Les
+types de préférences sont compilés en commun ; cela ne constitue pas une prise
+en charge fonctionnelle.
 
 La 0.8.11 conserve le moteur local, le cache et les noms privés lorsqu’un
 contrôle direct confirme un accès aux autorités refusé ou indisponible.
@@ -93,15 +106,18 @@ persiste. Aucun résolveur tiers ou assouplissement DNSSEC n’est ajouté.
   échéance des signatures et renouvellement contrôlés. Une copie expirée n’est
   jamais prolongée artificiellement. Le retour à la récursion normale reste
   possible si les autorités racines sont joignables.
-- Configuration DNS locale conservée à l’arrêt, sans retour automatique aux anciens DNS ; test distinct du
-  moteur local et du chemin réellement utilisé par le système. Les VPN qui
-  imposent leur propre DNS sont signalés par ce test.
-- Service à la demande, lié au processus de l’app. Quitter permet au propriétaire
-  de garder les réglages actuels ou de rétablir les DNS du réseau. Le moteur,
-  la garde et le contrôleur s’arrêtent avant la fermeture de l’interface.
-  Une fermeture forcée est détectée et arrête aussi la session. Aucun moteur
-  ne démarre au boot. Fermer la fenêtre garde l’app dans la zone de notification.
-  La reprise après panne du contrôleur reste active pendant la session.
+- Restauration automatique des DNS du réseau à la désactivation et à la fermeture
+  (`Quitter`) ; affichage du **DNS actuel** et test distinct du moteur local et du
+  chemin réellement utilisé par le système. Les VPN qui imposent leur propre DNS
+  sont signalés par ce test.
+- Service à la demande, lié au processus de l’app. Désactiver ou quitter arrête
+  le moteur, retire les règles locales (y compris les filtres WFP KORBEN DNS sous
+  Windows) et rétablit automatiquement les DNS précédents du réseau, sans boîte
+  de dialogue supplémentaire. Une restauration manuelle de secours reste
+  disponible dans *Aide et à propos* (et sur l’accueil si localhost reste actif
+  à l’arrêt). Une fermeture forcée est détectée et arrête aussi la session. Aucun
+  moteur ne démarre au boot. Fermer la fenêtre garde l’app dans la zone de
+  notification. La reprise après panne du contrôleur reste active pendant la session.
 - Partage LAN facultatif : écoute sur les adresses IPv4 privées des interfaces
   physiques, accès limité au sous-réseau privé correspondant, UDP/TCP 53. Aucune
   écoute sur une adresse publique ou générique. Pas de DoH sur le LAN.
@@ -130,7 +146,7 @@ pendant une mise à jour. Le retrait de l’application ne restaure pas les DNS 
 si nécessaire, rétablir les DNS du réseau **avant** de désinstaller.
 
 Debian/Ubuntu : ouvrir le `.deb` avec le gestionnaire de logiciels, ou utiliser
-`sudo apt install ./KORBEN-DNS-0.8.6-linux-amd64.deb` (`arm64` sur Linux ARM64).
+`sudo apt install ./KORBEN-DNS-0.8.29-Linux-x86_64.deb` (`arm64` sur Linux ARM64).
 Fedora et distributions compatibles RPM : installer le `.rpm` avec le gestionnaire
 de paquets. Le premier clic d’activation affiche la demande d’autorisation Polkit.
 Une session graphique, systemd et une connexion Internet sont nécessaires.
@@ -289,32 +305,49 @@ Le code propre de cette distribution est proposé sous PolyForm Noncommercial
 restent des éléments de marque de leur titulaire ; les composants tiers gardent
 leurs licences, incluses dans les paquets.
 
-## Démarrage et absence de repli automatique — 0.8.2
+## Démarrage, restauration automatique et port 53 bloqué — 0.8.29
 
 L’ouverture à la connexion et le mode DNS à l’ouverture sont deux préférences
 indépendantes. Le mode s’applique une seule fois par session de l’interface,
 par une demande IPC authentifiée, avant le lancement du moteur. Les reprises
 du contrôleur pendant la même session conservent l’état demandé par l’utilisateur.
-La désactivation et **Quitter sans modifier les DNS** ne changent pas les DNS.
-Si localhost reste configuré sans moteur, la résolution peut s’arrêter. Les caches,
-connexions existantes et DNS propres aux VPN/navigateurs ne sont pas bloqués.
 
-**Rétablir les DNS du réseau et quitter** demande une autorisation administrateur.
-L’aide propose la même restauration sans quitter. Celle-ci met le moteur en pause ;
-les protections locales ne s’appliquent plus au trafic passé au réseau. En cas de
-refus, de contrôleur encore occupé ou de route non confirmée, l’app reste ouverte.
-Un résultat incertain ne signifie pas que rien n’a changé : vérifier les réglages
-et réessayer la restauration. Le mode DNS à l’ouverture reste inchangé pour la
-prochaine session. Voir [Fiabilité](../../docs/FIABILITE.md).
+Depuis la **0.8.29**, désactiver le DNS ou cliquer sur **Quitter** arrête Unbound,
+retire les règles locales et **rétablit automatiquement les DNS précédents du
+réseau**, sans boîte de dialogue intermédiaire. L’aide propose toujours un bouton
+de secours **Rétablir les DNS du réseau** (avec autorisation administrateur) si
+localhost reste configuré après un incident. La vérification de restauration
+n’est plus bloquée par un résolveur loopback tiers préexistant (ex. `127.0.0.2`
+ou `127.0.2.2`), tout en restant stricte sur `127.0.0.1`, `::1` et `127.0.0.53`.
+Le mode DNS à l’ouverture reste inchangé pour la prochaine session. Voir
+[Fiabilité](../../docs/FIABILITE.md).
 
-Linux avec systemd-resolved : une politique locale persistante est écrite dans
-`/etc/systemd/resolved.conf.d/90-korben-dns.conf` (DNS localhost, aucun FallbackDNS,
-routage racine). Elle reste après un arrêt ou retrait, sans moteur au boot.
-Le changement manuel de DNS doit aussi modifier ou retirer cette politique.
-La commande administrateur `dns-personnel restore-network` est appelée uniquement
-sur demande explicite ; ni l’arrêt automatique ni la désactivation ne l’appellent.
-Après avoir retiré ou modifié cette politique, redémarrer `systemd-resolved`
-pour appliquer aussi le changement à sa configuration globale déjà chargée.
+### Port 53 bloqué, VPN, pare-feu et FAI
+
+La récursion directe exige l’accès local et sortant au port DNS 53 (UDP/TCP).
+KORBEN DNS refuse de démarrer et ne modifie pas les DNS du PC dans trois cas :
+
+- **Port 53 déjà occupé** : un autre résolveur local (`dnsmasq`, AdGuard Home,
+  etc.) écoute déjà sur le port 53 ; l’interface indique le programme détecté.
+- **VPN ou pare-feu bloquant le port 53** : sous Windows, certaines protections
+  VPN anti-fuite DNS / *Kill Switch* / *Threat Protection* installent des filtres
+  noyau WFP (`BLOCK` sur le port 53, ex. NordVPN `NDivert` / `travis`) qui
+  renvoient `os error 10013` même vers `127.0.0.1:53`. KORBEN DNS ne contourne
+  jamais le pare-feu d’un VPN et affiche localement le filtre ou programme
+  détecté. Sur les VPN qui le permettent, vous pouvez configurer `127.0.0.1` comme
+  DNS personnalisé dans le VPN.
+- **FAI ou réseau bloquant le port 53 sortant** (réseau d’entreprise, Wi-Fi
+  public, certains opérateurs) : la résolution récursive directe est bloquée par
+  le réseau lui-même et KORBEN DNS ne peut pas fonctionner sur Windows ou Linux
+  dans cet environnement.
+
+Linux avec `systemd-resolved` : la politique locale est écrite dans
+`/etc/systemd/resolved.conf.d/90-korben-dns.conf` lors de l’activation puis
+retirée automatiquement à la désactivation ou à la fermeture (avec rechargement
+de `systemd-resolved`). Si `NetworkManager` tourne mais laisse les cartes
+physiques `unmanaged` (Ubuntu 24.04 avec `netplan`/`systemd-networkd`),
+l’auxiliaire utilise automatiquement `systemd-resolved`. En cas de secours
+manuel, `dns-personnel restore-network` reste disponible avec droits administrateur.
 
 ## Blocages personnels — 0.8.2
 

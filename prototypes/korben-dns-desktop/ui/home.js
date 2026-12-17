@@ -3,17 +3,26 @@ import {canonicalIP} from './domain.js';
 
 export const homeStrings = {
  localEngine:['Local resolver','Moteur local'],systemDNS:['System DNS','DNS système'],
+ currentDNS:['Current DNS','DNS actuel'],
  otherDNS:['Other DNS','Autre DNS'],noDNS:['No DNS announced','Aucun DNS annoncé'],
  unverified:['Unverified','Non vérifié'],uncertain:['Status unconfirmed','État à confirmer'],
  connecting:['Contacting the service…','Connexion au service…'],
  waitingForService:['Waiting for the local service to respond…','En attente de la réponse du service local…'],
  engineFailed:['DNS startup failed','Échec du démarrage du DNS'],
+ localDenied:['Access to DNS port 53 blocked','Accès au port DNS 53 bloqué'],
+ thirdPartyDNS:['Another program already manages DNS','Un autre programme gère déjà vos DNS'],
+ localDeniedHint:['Another program (VPN, antivirus or firewall) is blocking access to DNS port 53 on this computer.','Un autre programme (VPN, antivirus ou pare-feu) bloque l’accès au port DNS 53 sur cet ordinateur.'],
+ port53Blocked:['DNS port 53 unreachable','Port DNS 53 inaccessible'],
+ port53BlockedHint:['Your ISP, network, or another program is blocking DNS port 53. Check your VPN, firewall, or internet connection.','Votre fournisseur d’accès Internet, votre réseau ou un autre programme bloque le port DNS 53. Vérifiez votre VPN, votre pare-feu ou votre connexion Internet.'],
+ serviceTimeout:['Service response timed out','Délai de réponse du service dépassé'],
+ portBusy:['DNS port 53 already in use','Port DNS 53 déjà utilisé'],
+ portBusyHint:['Another program already manages DNS on port 53 on this computer. Disable it to start KORBEN DNS.','Un autre programme gère déjà les DNS sur le port 53 de cet ordinateur. Désactivez-le pour démarrer KORBEN DNS.'],
  engineFailedHint:['The service responded, but the local resolver could not start. Open Help for diagnostics.','Le service répond, mais le moteur DNS n’a pas pu démarrer. Ouvrez Aide pour obtenir un diagnostic.'],
  staleHint:['Could not verify the latest service information. Retrying automatically.','Les dernières informations du service n’ont pas pu être vérifiées. Nouvelle tentative automatique.'],
  limited:['Limited check','Contrôle limité'],limitedHint:['Your rules restrict the test domains. The resolver still honors your rules.','Vos règles limitent les domaines de contrôle. Elles restent respectées.'],
- stoppingHint:['Waiting for confirmation that the resolver has stopped.','En attente de la confirmation de l’arrêt du moteur.'],
+ stoppingHint:['Stopping the resolver and restoring network DNS…','Arrêt du moteur et rétablissement des DNS du réseau…'],
  setupHint:['Enable DNS to install your local resolver.','Activez le DNS pour installer votre résolveur local.'],
- pausedNetwork:['Local DNS is paused.','Le DNS local est en pause.'],
+ pausedNetwork:['Local DNS is disabled. Network DNS is active.','Le DNS local est désactivé. Les DNS du réseau sont actifs.'],
  idleFilters:['Off','Désactivés'],pausedFilters:['Paused','En pause'],updatingFilters:['Updating…','Actualisation…'],
  checkLists:['Check lists','Listes à vérifier'],oneRule:['1 rule','1 règle'],rulesCount:['rules','règles'],
  checkingConnection:['Testing korben.info and the system DNS…','Test de korben.info et du DNS système…'],
@@ -25,14 +34,12 @@ export const homeStrings = {
  routeUnknown:['System DNS test inconclusive.','Test du DNS système non concluant.'],
  staleTest:['DNS changed. Run the test again.','Le chemin DNS a changé. Relancez le test.'],
  freshSettings:['Settings not verified. Wait for the next service check.','Réglages non vérifiés. Attendez la prochaine lecture du service.'],
- quitChoice:['Which DNS should stay configured?','Quels DNS garder après l’arrêt ?'],
- keepDNS:['Quit without changing DNS','Quitter sans modifier les DNS'],
- keepHint:['If DNS points to localhost, lookups may stop until you turn KORBEN DNS back on.','Si le DNS pointe sur localhost, les sites risquent de ne plus répondre tant que KORBEN DNS reste arrêté.'],
+ quitChoice:['Restore network DNS and quit?','Rétablir les DNS du réseau et quitter ?'],
  restoreQuit:['Restore network DNS and quit','Rétablir les DNS du réseau et quitter'],
  restoreHint:['Restoring the previous DNS stops the resolver and its protections. The network will handle your DNS requests. Administrator approval is required.','La restauration arrête le moteur et ses protections. Le réseau reprend vos requêtes DNS. Une autorisation administrateur est nécessaire.'],
  restoring:['Restoring and checking DNS settings…','Restauration et vérification des DNS…'],
  restoredDNS:['Network DNS settings confirmed.','Réglages DNS du réseau confirmés.'],
- quitOptions:['When quitting, choose whether to restore the previous DNS settings.','En quittant, vous pouvez rétablir les DNS précédents.'],
+ quitOptions:['Disabling or quitting automatically restores network DNS.','Désactiver ou quitter rétablit automatiquement les DNS du réseau.'],
  inspecting:['Checking network interfaces…','Vérification des interfaces réseau…'],
 };
 
@@ -68,7 +75,62 @@ export function connectionReport(reply,translate,language) {
  return {ok:valid&&system===true,text:`korben.info · ${answer}${timing}\n${route}`};
 }
 
-function resolverState(snapshot,pending,pollError,slowPoll,translate) {
+function refusalState(snapshot, language, translate) {
+ const status = snapshot.status;
+ const failure = snapshot.startup_diagnostics?.last_engine_failure;
+ const code = failure?.code;
+ const trace = failure?.trace;
+ const program = typeof status?.conflict_program === 'string' && status.conflict_program.trim() ? status.conflict_program.trim() : null;
+ const dns = typeof status?.conflict_dns === 'string' && status.conflict_dns.trim() ? status.conflict_dns.trim() : null;
+ const fr = language === 'fr';
+ if (code === 'local_port_53_in_use') {
+  const hint = program
+   ? (fr
+    ? `Un autre programme (${program}) gère déjà les DNS sur le port 53. Désactivez-le pour démarrer KORBEN DNS.`
+    : `Another program (${program}) already manages DNS on port 53. Disable it to start KORBEN DNS.`)
+   : translate('portBusyHint');
+  return {title: translate('portBusy'), hint, tone: 'failure'};
+ }
+ if (code === 'local_dns_blocked' || (trace?.local_canary_tcp === 'access_denied' && trace.tcp_io === 'connect' && trace.tcp_listener === 'engine')) {
+  const thirdParty = !!(program || dns || trace?.third_party_loopback_dns);
+  const title = translate(thirdParty ? 'thirdPartyDNS' : 'localDenied');
+  let hint = translate('localDeniedHint');
+  if (program && dns) {
+   hint = fr
+    ? `Le programme ${program} (sur ${dns}) gère déjà vos DNS et bloque le port 53. Désactivez-le pour démarrer KORBEN DNS.`
+    : `${program} (on ${dns}) already manages DNS and blocks port 53. Disable it to start KORBEN DNS.`;
+  } else if (program) {
+   hint = fr
+    ? `Le programme ${program} bloque l’accès au port DNS 53. Désactivez-le pour démarrer KORBEN DNS.`
+    : `${program} is blocking access to DNS port 53. Disable it to start KORBEN DNS.`;
+  } else if (dns) {
+   hint = fr
+    ? `Un autre programme (VPN, antivirus ou filtre DNS sur ${dns}) gère déjà vos DNS et bloque le port 53. Désactivez-le pour démarrer KORBEN DNS.`
+    : `Another program (VPN, antivirus or DNS filter on ${dns}) already manages DNS and blocks port 53. Disable it to start KORBEN DNS.`;
+  }
+  return {title, hint, tone: 'failure'};
+ }
+ if (code === 'port_53_blocked') {
+  let hint = translate('port53BlockedHint');
+  if (program && dns) {
+   hint = fr
+    ? `Le port DNS 53 est inaccessible : le programme ${program} (sur ${dns}) gère déjà vos DNS, ou votre fournisseur d’accès Internet bloque le port 53. Désactivez cet outil ou vérifiez votre connexion.`
+    : `DNS port 53 is unreachable: ${program} (on ${dns}) already manages DNS, or your ISP blocks port 53. Disable that tool or check your connection.`;
+  } else if (program) {
+   hint = fr
+    ? `Le port DNS 53 est bloqué par ${program} sur cet ordinateur. Désactivez-le pour démarrer KORBEN DNS.`
+    : `DNS port 53 is blocked by ${program} on this computer. Disable it to start KORBEN DNS.`;
+  } else if (dns) {
+   hint = fr
+    ? `Le port DNS 53 est inaccessible : un autre programme (sur ${dns}) gère déjà vos DNS, ou votre fournisseur d’accès Internet bloque le port 53. Désactivez-le ou vérifiez votre connexion.`
+    : `DNS port 53 is unreachable: another program (on ${dns}) already manages DNS, or your ISP blocks port 53. Disable it or check your connection.`;
+  }
+  return {title: translate('port53Blocked'), hint, tone: 'failure'};
+ }
+ return null;
+}
+
+function resolverState(snapshot,pending,pollError,slowPoll,translate,language) {
  const {status,installed,preferences,network}=snapshot;
  const active=status?.running===true,health=status?.health,relay=activeRelay(status,translate);
  const message=(title,hint,tone='warning')=>({title:translate(title),hint:translate(hint),tone});
@@ -80,6 +142,11 @@ function resolverState(snapshot,pending,pollError,slowPoll,translate) {
  if(status?.clock_wrong&&preferences?.enabled)return message('clockWrong','clockHint','failure');
  if(!status||['unavailable','error'].includes(status.phase)){
   if(!active&&network?.route?.local_default)return message('deadLocal','deadLocalHint','failure');
+  if(status?.phase==='unavailable'&&snapshot.startup_diagnostics?.service_error==='control_timeout')return message('serviceTimeout','waitingForService');
+  if(status?.phase==='error'){
+   const refused=refusalState(snapshot,language,translate);
+   if(refused)return refused;
+  }
   return status?.phase==='error'?message('engineFailed','engineFailedHint','failure'):message('unavailable','recover','failure');
  }
  if(powerConfirmed(snapshot,false))return message('off',network?.route?.local_default?'paused':'pausedNetwork','quiet');
@@ -101,6 +168,18 @@ function resolverState(snapshot,pending,pollError,slowPoll,translate) {
  if(health.state!=='healthy')return message('uncertain','checkingHint');
  if(relay)return {title:relay,hint:translate('relayActiveHint'),tone:'ready'};
  return message('on','ready','ready');
+}
+
+function currentDnsView(snapshot,pollError,translate) {
+ if(pollError)return {text:translate('unverified'),copy:null};
+ const servers=snapshot.network?.route?.default_servers;
+ if(Array.isArray(servers)&&servers.length>0){
+  const list=servers.filter(item=>typeof item==='string'&&item.trim());
+  if(list.length)return {text:list.join(' · '),copy:list[0]};
+ }
+ if(snapshot.network?.pending)return {text:translate('inspecting'),copy:null};
+ if(Array.isArray(servers))return {text:translate('noDNS'),copy:null};
+ return {text:translate('unverified'),copy:null};
 }
 
 function systemSummary(snapshot,translate) {
@@ -125,11 +204,12 @@ function filterSummary(snapshot,translate,language) {
 export function renderHome({snapshot,pending,busy,editable,slowPoll=false,pollError,error,testResult,lang,t,esc,toggle}) {
  const {status,preferences}=snapshot;
  const active=status?.running===true,waiting=!!pending||(!pollError&&(slowPoll||status?.phase==='starting'));
- const state=resolverState(snapshot,pending,pollError,slowPoll,t);
+ const state=resolverState(snapshot,pending,pollError,slowPoll,t,lang);
  const uncertain=waiting||!!pollError;
  const locked=busy||uncertain||snapshot.installed&&snapshot.owner_matches===false;
  const sharing=preferences?.share_lan===true;
- const recovery=canRestore(snapshot)&&!waiting&&!active&&snapshot.network?.route?.local_default!==false;
+ const recovery=canRestore(snapshot)&&!waiting&&!active&&snapshot.network?.route?.local_default===true;
+ const currentDns=currentDnsView(snapshot,pollError,t);
  const lan=active&&sharing&&!uncertain&&!status.sharing_error?(snapshot.lan??[]).map(item=>item.address).join(' · '):'';
  const icon=path=>`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${path}</svg>`;
  const shortcut=(page,label,value,path)=>`<button class="row shortcut" data-page="${page}">${icon(path)}<span>${esc(t(label))}</span><strong>${esc(value)}</strong>${icon('<path d="m9 6 6 6-6 6"/>')}</button>`;
@@ -150,8 +230,8 @@ export function renderHome({snapshot,pending,busy,editable,slowPoll=false,pollEr
   <section class="card">
    ${shortcut('general','systemDNS',uncertain?t('unverified'):systemSummary(snapshot,t),'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>')}
    ${shortcut('filters','filters',uncertain?t('unverified'):filterSummary(snapshot,t,lang),'<path d="M3 5h18M6 12h12m-9 7h6"/>')}
-   <div class="row"><div class="details"><span class="caption">${esc(t('local'))}</span><code>127.0.0.1 · ::1</code></div>
-    <button class="icon" id="copy-local" aria-label="${esc(t('copy'))} 127.0.0.1">${icon('<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>')}</button>
+   <div class="row"><div class="details"><span class="caption">${esc(t('currentDNS'))}</span><code>${esc(currentDns.text)}</code></div>
+    ${currentDns.copy?`<button class="icon" id="copy-local" data-copy="${esc(currentDns.copy)}" aria-label="${esc(t('copy'))} ${esc(currentDns.copy)}">${icon('<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>')}</button>`:''}
    </div>
    <div class="row"><span>${esc(t('share'))}</span>${toggle('share',sharing,t('share'),uncertain||!editable)}</div>
    ${active&&sharing&&!uncertain?`<div class="row"><div class="details"><span class="caption">${esc(t(status.sharing_error?'sharingError':lan?'lanSetup':snapshot.network?.pending?'inspecting':snapshot.network?.error?'unverified':'noLan'))}</span>${lan?`<code>${esc(lan)}</code>`:''}</div></div>`:''}

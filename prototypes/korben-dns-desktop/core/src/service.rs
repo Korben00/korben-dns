@@ -758,21 +758,78 @@ fn restore_exclusive(
 pub fn can_restore() -> bool {
     public_settings().is_some_and(|settings| os::owner().as_ref() == Ok(&settings.owner))
 }
-pub fn network_restored(network: &Value) -> bool {
-    if network["pending"] == true || !network["error"].is_null() {
-        return false;
+pub fn is_korben_loopback(address: std::net::IpAddr) -> bool {
+    match address.to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            ip == std::net::Ipv4Addr::LOCALHOST || ip == std::net::Ipv4Addr::new(127, 0, 0, 53)
+        }
+        std::net::IpAddr::V6(ip) => ip == std::net::Ipv6Addr::LOCALHOST,
     }
-    let route = &network["route"];
-    route["local_default"] == false && route["default_servers"].as_array().is_some_and(|servers| {
-        !servers.is_empty() && servers.iter().all(|server| {
-            server.as_str().and_then(|text| text.split('%').next()?.parse::<std::net::IpAddr>().ok())
-                .is_some_and(|address| {
-                    let address = address.to_canonical();
-                    !address.is_unspecified() && !address.is_loopback() && !address.is_multicast()
-                        && address != std::net::Ipv4Addr::BROADCAST
-                })
+}
+/// Returns the first third-party loopback DNS server configured on active
+/// interfaces (such as `127.0.0.2` or Cloudflare WARP `127.0.2.2`), ignoring
+/// KORBEN DNS's own `127.0.0.1` / `::1` and Linux's `127.0.0.53` stub.
+pub fn third_party_loopback_dns(network: &Value) -> Option<std::net::IpAddr> {
+    let servers = network["route"]["default_servers"].as_array()?;
+    for server in servers {
+        let Some(address) = server
+            .as_str()
+            .and_then(|text| text.split('%').next()?.parse::<std::net::IpAddr>().ok())
+        else {
+            continue;
+        };
+        let canonical = address.to_canonical();
+        if canonical.is_loopback() && !is_korben_loopback(canonical) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+/// Whether KORBEN DNS's own localhost addresses (`127.0.0.1` / `::1`) are still
+/// present in the active system DNS configuration.
+pub fn korben_dns_active(network: &Value) -> bool {
+    if network["route"]["local_default"] == true {
+        return true;
+    }
+    network["route"]["default_servers"]
+        .as_array()
+        .is_some_and(|servers| {
+            servers.iter().any(|server| {
+                server
+                    .as_str()
+                    .and_then(|text| text.split('%').next()?.parse::<std::net::IpAddr>().ok())
+                    .is_some_and(is_korben_loopback)
+            })
         })
-    })
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreCheck {
+    Confirmed, InspectionFailed, Pending, MissingRoute, LocalDefault, NoServers, InvalidServer, LoopbackServer,
+}
+pub fn restore_check(network: &Value) -> RestoreCheck {
+    use RestoreCheck::*;
+    if network["pending"] == true { return Pending; }
+    if !network["error"].is_null() { return InspectionFailed; }
+    let route = &network["route"];
+    match route["local_default"].as_bool() {
+        Some(true) => return LocalDefault,
+        None => return MissingRoute,
+        Some(false) => {}
+    }
+    let Some(servers) = route["default_servers"].as_array() else { return MissingRoute };
+    if servers.is_empty() { return NoServers; }
+    for server in servers {
+        let Some(address) = server.as_str().and_then(|text| text.split('%').next()?.parse::<std::net::IpAddr>().ok()) else {
+            return InvalidServer;
+        };
+        let address = address.to_canonical();
+        if is_korben_loopback(address) { return LoopbackServer; }
+        if address.is_unspecified() || address.is_multicast() || address == std::net::Ipv4Addr::BROADCAST {
+            return InvalidServer;
+        }
+    }
+    Confirmed
 }
 fn confirm_removal(state: &Path, result: &Value) -> Result<()> {
     if result["restored"] != true || state.join("network.json").try_exists().map_err(|error| error.to_string())? {
@@ -981,7 +1038,11 @@ mod tests {
     }
     #[test]
     fn restoration_requires_an_explicit_route_without_local_resolver_entries() {
+        let network_restored = |value: &Value| restore_check(value) == RestoreCheck::Confirmed;
         let network = |servers: Value| json!({"route":{"local_default":false,"default_servers":servers}});
+        assert_eq!(restore_check(&network(json!(["192.0.2.1","192.0.2.2","::ffff:127.0.0.1"]))), RestoreCheck::LoopbackServer);
+        assert_eq!(restore_check(&network(json!(["192.0.2.1","192.0.2.2","::"]))), RestoreCheck::InvalidServer);
+        assert_eq!(restore_check(&json!({"error":"private"})), RestoreCheck::InspectionFailed);
         for servers in [json!([]), json!([null]), json!(["invalid"]), json!(["192.0.2.1","127.0.0.1"]),
             json!(["0:0:0:0:0:0:0:1"]), json!(["::ffff:127.0.0.1"]), json!(["::"]),
             json!(["127.0.0.53"]), json!(["255.255.255.255"]), json!(["ff02::1"])] {
@@ -991,6 +1052,19 @@ mod tests {
         assert!(!network_restored(&json!({"error":"incomplete","route":{"local_default":false,"default_servers":["192.0.2.1"]}})));
         assert!(!network_restored(&json!({"route":{"local_default":true,"default_servers":["192.0.2.1"]}})));
         assert!(network_restored(&network(json!(["192.0.2.1", "fe80::1%12"]))));
+        // Third-party loopback proxies (e.g. 127.0.0.2 or Cloudflare WARP 127.0.2.2)
+        // are distinct from KORBEN DNS's 127.0.0.1 / ::1 and must not block restoration.
+        let with_third_party = network(json!(["192.0.2.1", "127.0.0.2", "192.0.2.2"]));
+        assert_eq!(restore_check(&with_third_party), RestoreCheck::Confirmed);
+        assert_eq!(
+            third_party_loopback_dns(&with_third_party),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)))
+        );
+        assert!(!korben_dns_active(&with_third_party));
+        assert_eq!(restore_check(&network(json!(["127.0.2.2", "127.0.2.3"]))), RestoreCheck::Confirmed);
+        assert!(korben_dns_active(&network(json!(["192.0.2.1", "127.0.0.1"]))));
+        assert!(korben_dns_active(&network(json!(["192.0.2.1", "::ffff:127.0.0.1"]))));
+        assert_eq!(third_party_loopback_dns(&network(json!(["127.0.0.1", "::1", "127.0.0.53"]))), None);
     }
     #[test]
     fn stale_capture_files_are_swept_and_live_ones_kept() {

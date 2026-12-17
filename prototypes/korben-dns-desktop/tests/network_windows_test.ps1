@@ -89,6 +89,9 @@ try {
     $global:LASTEXITCODE = 0
     $null = Invoke-Helper restore
     Check (($global:Servers[2] -join ',') -eq $global:StaticIPv4 -and ($global:Servers[23] -join ',') -eq 'fe80::1') 'resetting IPv6 does not erase static IPv4 DNS'
+    $null = Invoke-Helper activate
+    $stopResult = Invoke-Helper stop
+    Check ($stopResult.stopped -and $stopResult.restored -and ($stopResult.dns_kept -eq $false) -and ($global:Servers[2] -join ',') -eq $global:StaticIPv4 -and ($global:Servers[23] -join ',') -eq 'fe80::1' -and !(Test-Path (Join-Path $state 'network.json'))) 'stop automatically restores previous DNS and removes the snapshot'
     $global:Servers[2] = @()
     $global:Servers[23] = @('fec0:0:0:ffff::1','fec0:0:0:ffff::2','fec0:0:0:ffff::3')
     Check ((Invoke-Helper inspect).route.default_servers.Count -eq 0) 'Windows fallback placeholders alone cannot confirm restoration'
