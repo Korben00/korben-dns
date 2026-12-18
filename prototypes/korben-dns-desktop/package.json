@@ -1,6 +1,6 @@
 {
   "name": "korben-dns-desktop",
-  "version": "0.8.29",
+  "version": "0.8.30",
   "private": true,
   "description": "KORBEN DNS Windows/Linux desktop builds",
   "scripts": {

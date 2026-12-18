@@ -1666,6 +1666,13 @@ pub fn dns_listener(port: u16, engine: u32, tcp: bool) -> Option<crate::startup_
         let local_port = u16::from_be_bytes([row[address + 4], row[address + 5]]);
         if !crate::wfp::conflicts_with_local_dns(ip.into(), local_port, port) { continue; }
         let owner = u32::from_ne_bytes(row[pid..pid + 4].try_into().ok()?);
+        if !tcp
+            && owner != engine
+            && ip.is_unspecified()
+            && is_ics_wildcard_udp(ip.into(), local_port, port, owner, process_image(owner).as_deref())
+        {
+            continue;
+        }
         let current = if owner == engine { Listener::Engine } else { Listener::Other };
         if listener != Listener::Missing && listener != current { return Some(Listener::Mixed); }
         listener = current;
@@ -1704,15 +1711,35 @@ fn image_matches(actual: Option<&Path>, expected: &Path) -> bool {
     normalize(actual) == normalize(expected)
 }
 
-fn service_display_name(pid: u32) -> Option<String> {
+unsafe fn read_wide_z(ptr: *const u16, limit: usize) -> Option<String> {
     use std::os::windows::ffi::OsStringExt;
-    if pid == 0 {
+    if ptr.is_null() {
         return None;
+    }
+    let mut len = 0usize;
+    while len < limit && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    Some(
+        std::ffi::OsString::from_wide(std::slice::from_raw_parts(ptr, len))
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Returns `(service_name, display_name)` for every active Win32 service hosted
+/// by `pid`.
+fn services_for_pid(pid: u32) -> Vec<(String, Option<String>)> {
+    if pid == 0 {
+        return Vec::new();
     }
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ENUMERATE_SERVICE);
         if scm.is_null() {
-            return None;
+            return Vec::new();
         }
         let mut needed: u32 = 0;
         let mut count: u32 = 0;
@@ -1731,7 +1758,7 @@ fn service_display_name(pid: u32) -> Option<String> {
         );
         if needed == 0 || needed > 4 * 1024 * 1024 {
             CloseServiceHandle(scm);
-            return None;
+            return Vec::new();
         }
         let mut buf = vec![0u8; needed as usize + 4096];
         let mut returned: u32 = 0;
@@ -1748,7 +1775,7 @@ fn service_display_name(pid: u32) -> Option<String> {
             &mut resume2,
             std::ptr::null(),
         );
-        let mut found = None;
+        let mut found = Vec::new();
         if ok != 0 && returned > 0 {
             let entries = buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>();
             for i in 0..returned as usize {
@@ -1756,30 +1783,55 @@ fn service_display_name(pid: u32) -> Option<String> {
                 if entry.ServiceStatusProcess.dwProcessId != pid {
                     continue;
                 }
-                let ptr = if !entry.lpDisplayName.is_null() {
-                    entry.lpDisplayName
-                } else {
-                    entry.lpServiceName
-                };
-                if ptr.is_null() {
-                    continue;
-                }
-                let mut len = 0usize;
-                while len < 256 && *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                let name = std::ffi::OsString::from_wide(std::slice::from_raw_parts(ptr, len))
-                    .to_string_lossy()
-                    .into_owned();
-                if let Some(clean) = crate::os::sanitize_program_name(&name) {
-                    found = Some(clean);
-                    break;
+                let service_name = read_wide_z(entry.lpServiceName, 256).unwrap_or_default();
+                let display_name = read_wide_z(entry.lpDisplayName, 256);
+                if !service_name.is_empty() || display_name.is_some() {
+                    found.push((service_name, display_name));
                 }
             }
         }
         CloseServiceHandle(scm);
         found
     }
+}
+
+fn service_display_name(pid: u32) -> Option<String> {
+    for (service_name, display_name) in services_for_pid(pid) {
+        let candidate = display_name.as_deref().unwrap_or(service_name.as_str());
+        if let Some(clean) = crate::os::sanitize_program_name(candidate) {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+fn is_ics_wildcard_udp(
+    addr: std::net::IpAddr,
+    local_port: u16,
+    target_port: u16,
+    pid: u32,
+    image: Option<&Path>,
+) -> bool {
+    if !addr.is_unspecified()
+        || local_port != crate::wfp::DNS_PORT
+        || target_port != crate::wfp::DNS_PORT
+        || pid == 0
+    {
+        return false;
+    }
+    let owner_sid = process_owner(pid);
+    let is_svchost = image_matches(image, &system_dir().join("svchost.exe"));
+    let services = services_for_pid(pid);
+    let service_names: Vec<&str> = services.iter().map(|(name, _)| name.as_str()).collect();
+    crate::wfp::is_coexisting_ics_wildcard_udp(
+        true,
+        addr,
+        local_port,
+        target_port,
+        owner_sid.as_deref(),
+        is_svchost,
+        &service_names,
+    )
 }
 
 fn friendly_program_name(pid: u32, image: Option<&Path>) -> Option<String> {
@@ -1818,6 +1870,11 @@ pub fn dns_program_on_address(target: std::net::IpAddr, port: u16) -> Option<Str
                 let ip = IpAddr::V4(Ipv4Addr::from(row.local_addr.to_ne_bytes()));
                 let local_port = u16::from_be(row.local_port as u16);
                 if matches_target(ip, local_port) {
+                    if ip.is_unspecified()
+                        && is_ics_wildcard_udp(ip, local_port, port, row.pid, process_image(row.pid).as_deref())
+                    {
+                        continue;
+                    }
                     if let Some(name) = resolve(row.pid) {
                         return Some(name);
                     }
@@ -1854,6 +1911,11 @@ pub fn dns_program_on_address(target: std::net::IpAddr, port: u16) -> Option<Str
                 let ip = IpAddr::V6(Ipv6Addr::from(row.local_addr));
                 let local_port = u16::from_be(row.local_port as u16);
                 if matches_target(ip, local_port) {
+                    if ip.is_unspecified()
+                        && is_ics_wildcard_udp(ip, local_port, port, row.pid, process_image(row.pid).as_deref())
+                    {
+                        continue;
+                    }
                     if let Some(name) = resolve(row.pid) {
                         return Some(name);
                     }
@@ -1900,6 +1962,12 @@ pub fn ensure_port_free(port: u16, expected_image: &Path) -> Result<()> {
         let owner_ok = port != crate::wfp::DNS_PORT
             || process_owner(pid).as_deref() == Some("S-1-5-19");
         if image_matches(image.as_deref(), expected_image) && owner_ok {
+            return Ok(());
+        }
+        // Windows Internet Connection Sharing (SharedAccess / WSL2 / Hyper-V)
+        // binds UDP 0.0.0.0:53 (or [::]:53) under LocalSystem in svchost.exe
+        // without blocking Unbound's exact loopback bind on 127.0.0.1:53 / ::1:53.
+        if proto == "UDP" && is_ics_wildcard_udp(addr, port, port, pid, image.as_deref()) {
             return Ok(());
         }
         let program_text = friendly_program_name(pid, image.as_deref())
@@ -2119,7 +2187,22 @@ pub(crate) fn peer_process(
     }
 }
 pub fn process_owner(pid: u32) -> Option<String> {
-    process_identity(pid).map(|(owner, _)| owner)
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut token = std::ptr::null_mut();
+        let owner = if OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0 {
+            let sid = token_user(token).ok();
+            CloseHandle(token);
+            sid
+        } else {
+            None
+        };
+        CloseHandle(process);
+        owner
+    }
 }
 pub fn peer_allowed(local: std::net::SocketAddr, peer: std::net::SocketAddr, owner: &str) -> bool {
     let Some(pid) = owning_pid(local, peer) else {

@@ -93,6 +93,21 @@ test('system route and filter health do not inherit local engine status',()=>{
  assert.match(display(snapshot,1),/<strong>Listes à vérifier/);
  snapshot.network.route.tailscale_override=true;
  assert.match(display(snapshot),/<strong>Tailscale/);
+ snapshot.network.route={local_default:false,tailscale_override:false,wireguard_override:true,wireguard_conflict:false,default_servers:['10.10.0.1']};
+ assert.match(display(snapshot),/<strong>WireGuard/);
+ assert.match(display(snapshot),/overview ready/);
+ snapshot.network.route={local_default:false,tailscale_override:false,wireguard_override:true,wireguard_conflict:true,default_servers:['10.10.0.1','127.0.0.1']};
+ for(const language of [0,1]){
+  const html=display(snapshot,language);
+  assert.match(html,language?/<strong>Conflit WireGuard/:/<strong>WireGuard conflict/);
+  assert.match(html,/overview warning/);
+  assert.match(html,language?/Conflit DNS avec WireGuard/:/DNS conflict with WireGuard/);
+  assert.match(html,language?/priorité DNS exclusive/:/exclusive DNS priority/);
+  assert.doesNotMatch(html,/overview ready/);
+ }
+ snapshot.preferences.manage_system_dns=false;
+ assert.match(display(snapshot),/overview ready/);
+ snapshot.preferences.manage_system_dns=true;
  snapshot.status={running:false,phase:'unavailable'};
  assert.match(display(snapshot),/Service unavailable/);
  assert.doesNotMatch(display(snapshot),/DNS disabled/);

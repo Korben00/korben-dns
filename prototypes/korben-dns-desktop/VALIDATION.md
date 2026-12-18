@@ -1,5 +1,29 @@
 # KORBEN DNS — validation
 
+## Sortie multi-OS 0.8.30 — macOS build 48, Windows x64 et Linux x86-64/ARM64
+
+Cette version aligne les numéros de version sur les trois systèmes et corrige
+trois retours terrain Windows et Linux :
+
+- **Coexistence Windows avec ICS (`SharedAccess`) / WSL2 / Docker** : le contrôle
+  pré-démarrage du port 53 et la détection d’écoute (`wfp.rs` / `windows.rs`)
+  autorisent désormais le bind wildcard `UDP 0.0.0.0:53` du service Windows
+  `SharedAccess` (`LocalSystem` dans `svchost.exe`) pendant qu’Unbound reste
+  verrouillé sur `127.0.0.1:53` et `[::1]:53` via WFP. Validé de bout en bout en
+  VM Windows 11 24H2 avec ICS actif (`192.168.137.1`), zone racine locale
+  vérifiée DNSSEC/ZONEMD, restauration DNS et désinstallation propre.
+- **Paquets RPM portables (openSUSE Tumbleweed & Fedora)** : `tauri.linux.conf.json`
+  utilise les capabilities RPM standard (`libwebkit2gtk-4.1.so.0()(64bit)`,
+  `libgtk-3.so.0()(64bit)`, `libayatana-appindicator3.so.1()(64bit)`,
+  `/usr/bin/certutil`) au lieu de noms de paquets spécifiques à Fedora. Validé
+  par installation réelle `zypper` + `ldd` sous openSUSE Tumbleweed et résolution
+  `dnf` sous Fedora 45, ainsi que par retour utilisateur sur openSUSE Tumbleweed.
+- **Détection des conflits DNS WireGuard sous Linux** : `helpers/network.py` et
+  `ui/home.js` distinguent un relais WireGuard exclusif (`WireGuard`) d’un
+  mélange conflictuel `127.0.0.1` + DNS WireGuard dans `/etc/resolv.conf` ou
+  `systemd-resolved` (`Conflit DNS avec WireGuard` / `WireGuard conflict`), sans
+  faux positif pour le split-DNS par domaine ou les tunnels sans DNS.
+
 ## Sortie multi-OS 0.8.29 — macOS build 47, Windows x64 et Linux x86-64/ARM64
 
 Cette version aligne le cycle de vie, la gestion du port DNS 53 et l’interface

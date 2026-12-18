@@ -239,6 +239,39 @@ pub fn conflicts_with_local_dns(addr: IpAddr, port: u16, target_port: u16) -> bo
     }
 }
 
+/// Windows SID for `NT AUTHORITY\SYSTEM` (`LocalSystem`).
+pub const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+
+/// Whether a Windows socket on `local_port` is the built-in Internet Connection
+/// Sharing (`SharedAccess`) wildcard UDP DNS proxy (`0.0.0.0:53` or `[::]:53`)
+/// hosted in `%SystemRoot%\System32\svchost.exe` under `LocalSystem`.
+///
+/// Windows 10/11 runs `SharedAccess` for WSL2, Hyper-V and Mobile Hotspot.
+/// Unbound (`LocalService`) binds strictly to `127.0.0.1:53` and `[::1]:53` and
+/// coexists with `SharedAccess`'s wildcard UDP socket while WFP
+/// `ALE_AUTH_RECV_ACCEPT` restricts loopback port 53 traffic to Unbound.
+/// Exact loopback binds, TCP listeners, non-LocalSystem processes, non-svchost
+/// binaries, and any other service remain hard conflicts.
+pub fn is_coexisting_ics_wildcard_udp(
+    is_udp: bool,
+    addr: IpAddr,
+    local_port: u16,
+    target_port: u16,
+    owner_sid: Option<&str>,
+    is_svchost: bool,
+    service_names: &[&str],
+) -> bool {
+    is_udp
+        && target_port == DNS_PORT
+        && local_port == DNS_PORT
+        && addr.is_unspecified()
+        && owner_sid == Some(LOCAL_SYSTEM_SID)
+        && is_svchost
+        && service_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("SharedAccess"))
+}
+
 /// Whether `ip` is matched by one of our exact WFP loopback block filters.
 pub fn blocked_exact_address(addr: IpAddr) -> bool {
     match addr {
@@ -1335,6 +1368,113 @@ mod tests {
             let ip: IpAddr = addr.parse().unwrap();
             assert!(!conflicts_with_local_dns(ip, 53, 53), "{addr}:53 must not conflict");
         }
+    }
+
+    #[test]
+    fn ics_wildcard_udp_coexistence_exemption_is_strictly_scoped() {
+        let v4_any: IpAddr = "0.0.0.0".parse().unwrap();
+        let v6_any: IpAddr = "::".parse().unwrap();
+
+        // Legitimate Windows SharedAccess (ICS) UDP wildcard listeners under LocalSystem.
+        assert!(is_coexisting_ics_wildcard_udp(
+            true,
+            v4_any,
+            53,
+            53,
+            Some(LOCAL_SYSTEM_SID),
+            true,
+            &["SharedAccess"],
+        ));
+        assert!(is_coexisting_ics_wildcard_udp(
+            true,
+            v6_any,
+            53,
+            53,
+            Some(LOCAL_SYSTEM_SID),
+            true,
+            &["Winmgmt", "sharedaccess"],
+        ));
+
+        // TCP must never be exempted.
+        assert!(!is_coexisting_ics_wildcard_udp(
+            false,
+            v4_any,
+            53,
+            53,
+            Some(LOCAL_SYSTEM_SID),
+            true,
+            &["SharedAccess"],
+        ));
+
+        // Exact loopback or specific interface binds must never be exempted.
+        for addr in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "192.168.137.1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!is_coexisting_ics_wildcard_udp(
+                true,
+                ip,
+                53,
+                53,
+                Some(LOCAL_SYSTEM_SID),
+                true,
+                &["SharedAccess"],
+            ));
+        }
+
+        // Non-53 ports, non-LocalSystem SIDs, non-svchost images, or other services must fail.
+        assert!(!is_coexisting_ics_wildcard_udp(
+            true,
+            v4_any,
+            5353,
+            5353,
+            Some(LOCAL_SYSTEM_SID),
+            true,
+            &["SharedAccess"],
+        ));
+        assert!(!is_coexisting_ics_wildcard_udp(
+            true,
+            v4_any,
+            53,
+            53,
+            Some("S-1-5-19"),
+            true,
+            &["SharedAccess"],
+        ));
+        assert!(!is_coexisting_ics_wildcard_udp(
+            true,
+            v4_any,
+            53,
+            53,
+            None,
+            true,
+            &["SharedAccess"],
+        ));
+        assert!(!is_coexisting_ics_wildcard_udp(
+            true,
+            v4_any,
+            53,
+            53,
+            Some(LOCAL_SYSTEM_SID),
+            false,
+            &["SharedAccess"],
+        ));
+        assert!(!is_coexisting_ics_wildcard_udp(
+            true,
+            v4_any,
+            53,
+            53,
+            Some(LOCAL_SYSTEM_SID),
+            true,
+            &["Dnscache", "SharedAccessFake"],
+        ));
+        assert!(!is_coexisting_ics_wildcard_udp(
+            true,
+            v4_any,
+            53,
+            53,
+            Some(LOCAL_SYSTEM_SID),
+            true,
+            &[],
+        ));
     }
 
     #[test]

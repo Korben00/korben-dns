@@ -1,6 +1,6 @@
 # KORBEN DNS — Windows et Linux
 
-Portage de l’application macOS vers Windows et Linux, version 0.8.29. L’interface
+Portage de l’application macOS vers Windows et Linux, version 0.8.30. L’interface
 est construite avec Tauri 2 et les composants sensibles restent dans un service
 Rust séparé. Le moteur Unbound, la validation de la racine, les zones privées et
 l’observation temporaire reprennent les mêmes règles que la version macOS.

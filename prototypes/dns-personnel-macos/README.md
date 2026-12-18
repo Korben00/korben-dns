@@ -1,4 +1,8 @@
-# KORBEN DNS — macOS 0.8.29
+# KORBEN DNS — macOS 0.8.30
+
+La 0.8.30 (build 48) aligne la version macOS avec la sortie multi-OS Windows et
+Linux (coexistence Windows ICS / WSL2 / Docker, dépendances RPM portables
+openSUSE / Fedora et détection des conflits DNS WireGuard sous Linux).
 
 La 0.8.29 (build 47) aligne la version macOS avec la sortie multi-OS Windows et
 Linux, masque dans l’interface les réglages de relais HTTPS tant qu’aucun relais
