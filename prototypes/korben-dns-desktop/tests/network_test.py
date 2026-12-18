@@ -224,4 +224,62 @@ class NetworkManagerTests(unittest.TestCase):
    assert stop_receipt['restored'] is True and stop_receipt['dns_kept'] is False
    assert dns['ens160']==['172.16.214.2','1.1.1.1']
    assert not (self.state/'network.json').exists()
+class WireGuardRouteTests(unittest.TestCase):
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory();self.state=Path(self.tmp.name);self.resolv=self.state/'resolv.conf'
+ def tearDown(self):self.tmp.cleanup()
+ def test_wireguard_mixed_resolv_conf_reports_conflict_under_network_manager(self):
+  self.resolv.write_text('nameserver 10.10.0.1\nnameserver 127.0.0.1\nnameserver fd00::53\n')
+  def fake_run(*args,**kw):
+   if args[1:]==('-j','-d','link','show'):return json.dumps([{'ifname':'wg-pro','flags':['POINTOPOINT','NOARP','UP'],'linkinfo':{'info_kind':'wireguard'}}])
+   if args[:4]==('nmcli','-t','-f','RUNNING'):return 'running'
+   if args[:4]==('nmcli','-t','-f','TYPE,DEVICE'):return 'wireguard:wg-pro\n802-3-ethernet:eth0'
+   if args[:4]==('nmcli','-t','-f','IP4.DNS,IP6.DNS'):return 'IP4.DNS[1]:10.10.0.1\nIP6.DNS[1]:fd00\\:\\:53'
+   return ''
+  with patch.object(network,'RESOLV',self.resolv),patch.object(network,'RESOLVCONF_DIRS',()),patch.object(network,'run',fake_run),patch.object(network.shutil,'which',lambda k:'/usr/bin/nmcli' if k=='nmcli' else None):
+   route=network.route_info()
+  assert route=={'local_default':False,'tailscale_override':False,'wireguard_override':True,'wireguard_conflict':True,'default_servers':['10.10.0.1','127.0.0.1','fd00::53']}
+ def test_wireguard_exclusive_resolv_conf_reports_override_without_conflict(self):
+  self.resolv.write_text('nameserver 10.10.0.1\n')
+  def fake_run(*args,**kw):
+   if args[1:]==('-j','-d','link','show'):return json.dumps([{'ifname':'wg0','flags':['UP'],'linkinfo':{'info_kind':'wireguard'}}])
+   if args[:4]==('nmcli','-t','-f','RUNNING'):return 'running'
+   if args[:4]==('nmcli','-t','-f','TYPE,DEVICE'):return 'wireguard:wg0'
+   if args[:4]==('nmcli','-t','-f','IP4.DNS,IP6.DNS'):return 'IP4.DNS[1]:10.10.0.1'
+   return ''
+  with patch.object(network,'RESOLV',self.resolv),patch.object(network,'RESOLVCONF_DIRS',()),patch.object(network,'run',fake_run),patch.object(network.shutil,'which',lambda k:'/usr/bin/nmcli' if k=='nmcli' else None):
+   route=network.route_info()
+  assert route['wireguard_override'] is True and route['wireguard_conflict'] is False and route['local_default'] is False
+ def test_wireguard_without_dns_does_not_trigger_false_positive(self):
+  self.resolv.write_text('nameserver 192.168.1.1\n')
+  def fake_run(*args,**kw):
+   if args[1:]==('-j','-d','link','show'):return json.dumps([{'ifname':'wg0','flags':['UP'],'linkinfo':{'info_kind':'wireguard'}}])
+   if args[:4]==('nmcli','-t','-f','RUNNING'):return 'running'
+   if args[:4]==('nmcli','-t','-f','TYPE,DEVICE'):return 'wireguard:wg0'
+   return ''
+  with patch.object(network,'RESOLV',self.resolv),patch.object(network,'RESOLVCONF_DIRS',()),patch.object(network,'run',fake_run),patch.object(network.shutil,'which',lambda k:'/usr/bin/nmcli' if k=='nmcli' else None):
+   route=network.route_info()
+  assert route['wireguard_override'] is False and route['wireguard_conflict'] is False
+ def test_wireguard_systemd_resolved_conflict_vs_split_dns(self):
+  def fake_run(*args,**kw):
+   if args[:3]==('systemctl','is-active','systemd-resolved'):return 'active'
+   if args[1:]==('-j','-d','link','show'):return json.dumps([{'ifname':'wg0','flags':['UP'],'linkinfo':{'info_kind':'wireguard'}}])
+   return ''
+  conflict_views={'dns':{'eth0':['127.0.0.1','::1'],'wg0':['10.10.0.1']},'domain':{'eth0':['~.'],'wg0':['~.']},'default-route':{'eth0':['yes'],'wg0':['yes']}}
+  with patch.object(network,'run',fake_run),patch.object(network,'link_values',lambda k:conflict_views[k]),patch.object(network.shutil,'which',lambda k:'/usr/bin/resolvectl' if k=='resolvectl' else None):
+   route=network.route_info()
+  assert route['wireguard_override'] is True and route['wireguard_conflict'] is True and route['local_default'] is False
+  split_views={'dns':{'eth0':['127.0.0.1','::1'],'wg0':['10.10.0.1']},'domain':{'eth0':['~.'],'wg0':['~corp.lan']},'default-route':{'eth0':['yes'],'wg0':['no']}}
+  with patch.object(network,'run',fake_run),patch.object(network,'link_values',lambda k:split_views[k]),patch.object(network.shutil,'which',lambda k:'/usr/bin/resolvectl' if k=='resolvectl' else None):
+   route=network.route_info()
+  assert route['wireguard_override'] is False and route['wireguard_conflict'] is False and route['local_default'] is True
+ def test_wireguard_resolvconf_interface_file_reports_conflict(self):
+  self.resolv.write_text('nameserver 10.20.0.1\nnameserver 127.0.0.1\n')
+  rdir=self.state/'resolvconf';rdir.mkdir();(rdir/'wg0.inet').write_text('nameserver 10.20.0.1\n')
+  def fake_run(*args,**kw):
+   if args[1:]==('-j','-d','link','show'):return json.dumps([{'ifname':'wg0','flags':['UP'],'linkinfo':{'info_kind':'wireguard'}}])
+   return ''
+  with patch.object(network,'RESOLV',self.resolv),patch.object(network,'RESOLVCONF_DIRS',(rdir,)),patch.object(network,'run',fake_run),patch.object(network.shutil,'which',lambda k:None):
+   route=network.route_info()
+  assert route['wireguard_override'] is True and route['wireguard_conflict'] is True
 if __name__=='__main__':unittest.main()

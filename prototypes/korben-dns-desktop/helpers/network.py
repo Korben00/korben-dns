@@ -11,10 +11,12 @@ import subprocess
 import tempfile
 
 LOCAL = ["127.0.0.1", "::1"]
+TAILSCALE = ("100.100.100.100", "fd7a:115c:a1e0::53")
 # Runs as root: tools come from the system directories, whatever PATH the
 # caller (service manager or pkexec) passed down.
 ENV = {**os.environ, "LC_ALL": "C", "LANG": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
 RESOLV = Path("/etc/resolv.conf")
+RESOLVCONF_DIRS = (Path("/run/resolvconf/interface"), Path("/var/run/resolvconf/interface"))
 RESOLVED_PIN = Path("/etc/systemd/resolved.conf.d/90-korben-dns.conf")
 RESOLVED_POLICY = "# KORBEN DNS: keep local DNS even while the app is stopped\n[Resolve]\nDNS=127.0.0.1 ::1\nFallbackDNS=\nDomains=~.\n"
 UNPRIVILEGED_PORT_START = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start")
@@ -53,14 +55,76 @@ def run(*args, input=None, check=True):
         raise RuntimeError(result.stderr.strip() or result.stdout.strip() or f"{args[0]} failed")
     return result.stdout.strip()
 
+def ip_bin():
+    return "/usr/sbin/ip" if Path("/usr/sbin/ip").exists() else "/usr/bin/ip"
+
+def canonical_ip(value):
+    try:
+        return str(ipaddress.ip_address(value.split("%", 1)[0].strip()))
+    except (ValueError, AttributeError):
+        return None
+
 def links():
     result = []
-    for link in json.loads(run("/usr/sbin/ip" if Path("/usr/sbin/ip").exists() else "/usr/bin/ip", "-j", "address", "show")):
+    for link in json.loads(run(ip_bin(), "-j", "address", "show")):
         name = link["ifname"]
         # A hardware/virtio device, never loopback, a tunnel, bridge or VPN.
         if not Path("/sys/class/net", name, "device").exists() or "UP" not in link.get("flags", []):
             continue
         result.append(link)
+    return result
+
+def wireguard_links():
+    found = []
+    raw = run(ip_bin(), "-j", "-d", "link", "show", check=False)
+    if raw:
+        try:
+            for link in json.loads(raw):
+                name = link.get("ifname")
+                if name and "UP" in link.get("flags", []) and link.get("linkinfo", {}).get("info_kind") == "wireguard":
+                    found.append(name)
+        except ValueError:
+            pass
+    if shutil.which("nmcli") and run("nmcli", "-t", "-f", "RUNNING", "general", check=False) == "running":
+        for line in run("nmcli", "-t", "-f", "TYPE,DEVICE", "connection", "show", "--active", check=False).splitlines():
+            kind, _, device = line.partition(":")
+            device = device.strip()
+            if kind == "wireguard" and device and device != "--":
+                found.append(device)
+    return list(dict.fromkeys(found))
+
+def nm_device_dns(interface):
+    result = set()
+    for line in run("nmcli", "-t", "-f", "IP4.DNS,IP6.DNS", "device", "show", interface, check=False).splitlines():
+        if ":" not in line:
+            continue
+        address = canonical_ip(line.split(":", 1)[1].replace("\\:", ":"))
+        if address:
+            result.add(address)
+    return result
+
+def resolvconf_interface_dns(interface):
+    result = set()
+    for directory in RESOLVCONF_DIRS:
+        if not directory.is_dir():
+            continue
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name != interface and not entry.name.startswith(interface + "."):
+                continue
+            try:
+                text = entry.read_text()
+            except OSError:
+                continue
+            for line in text.splitlines():
+                fields = line.split()
+                if len(fields) >= 2 and fields[0] == "nameserver":
+                    address = canonical_ip(fields[1])
+                    if address:
+                        result.add(address)
     return result
 
 def link_values(command):
@@ -71,17 +135,59 @@ def link_values(command):
         elif line.startswith("Global:"): result["global"] = line.split(":", 1)[1].split()
     return result
 
-def servers():
-    if shutil.which("resolvectl") and run("systemctl", "is-active", "systemd-resolved", check=False) == "active":
-        dns, domains, defaults = (link_values(k) for k in ("dns", "domain", "default-route"))
-        chosen = [key for key in dns if "~." in domains.get(key, [])]
-        if not chosen: chosen = [key for key in dns if key == "global" or "yes" in defaults.get(key, [])]
-        return list(dict.fromkeys(value for key in chosen for value in dns[key]))
+def resolved_default_links():
+    dns, domains, defaults = (link_values(k) for k in ("dns", "domain", "default-route"))
+    chosen = [key for key in dns if "~." in domains.get(key, [])]
+    if not chosen:
+        chosen = [key for key in dns if key == "global" or "yes" in defaults.get(key, [])]
+    return dns, chosen
+
+def resolv_file_servers():
     values = []
     for line in RESOLV.read_text().splitlines():
         fields = line.split()
         if len(fields) >= 2 and fields[0] == "nameserver": values.append(fields[1])
     return list(dict.fromkeys(values))
+
+def servers():
+    if shutil.which("resolvectl") and run("systemctl", "is-active", "systemd-resolved", check=False) == "active":
+        dns, chosen = resolved_default_links()
+        return list(dict.fromkeys(value for key in chosen for value in dns[key]))
+    return resolv_file_servers()
+
+def route_info():
+    wg_dns = set()
+    if shutil.which("resolvectl") and run("systemctl", "is-active", "systemd-resolved", check=False) == "active":
+        dns_map, chosen = resolved_default_links()
+        dns = list(dict.fromkeys(value for key in chosen for value in dns_map[key]))
+        if any(v not in LOCAL and v not in TAILSCALE for v in dns):
+            wg = set(wireguard_links())
+            for key in chosen:
+                if key in wg:
+                    for value in dns_map.get(key, []):
+                        address = canonical_ip(value)
+                        if address:
+                            wg_dns.add(address)
+    else:
+        dns = resolv_file_servers()
+        if any(v not in LOCAL and v not in TAILSCALE for v in dns):
+            wg = wireguard_links()
+            if wg:
+                nm = shutil.which("nmcli") and run("nmcli", "-t", "-f", "RUNNING", "general", check=False) == "running"
+                for interface in wg:
+                    if nm:
+                        wg_dns.update(nm_device_dns(interface))
+                    wg_dns.update(resolvconf_interface_dns(interface))
+    tailscale = any(v in TAILSCALE for v in dns)
+    wg_active = [v for v in dns if v not in LOCAL and v not in TAILSCALE and canonical_ip(v) in wg_dns]
+    wg_override = bool(wg_active) and not tailscale
+    return {
+        "local_default": bool(dns) and all(v in LOCAL for v in dns),
+        "tailscale_override": tailscale,
+        "wireguard_override": wg_override,
+        "wireguard_conflict": wg_override and any(v in LOCAL for v in dns),
+        "default_servers": dns,
+    }
 
 def inspect():
     lan = []
@@ -92,10 +198,7 @@ def inspect():
             private = [ipaddress.ip_network(v) for v in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
             if not any(ip.network.subnet_of(block) for block in private): continue
             lan.append({"interface": link["ifname"], "address": str(ip.ip), "prefix": ip.network.prefixlen})
-    dns = servers()
-    return {"lan": lan[:8], "unprivileged_port_exposed": unprivileged_dns_port_exposed(),
-            "route": {"local_default": bool(dns) and all(v in LOCAL for v in dns),
-             "tailscale_override": any(v in ["100.100.100.100", "fd7a:115c:a1e0::53"] for v in dns), "default_servers": dns}}
+    return {"lan": lan[:8], "unprivileged_port_exposed": unprivileged_dns_port_exposed(), "route": route_info()}
 
 def save(path, data):
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix="network-")

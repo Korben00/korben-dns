@@ -5,6 +5,9 @@ export const homeStrings = {
  localEngine:['Local resolver','Moteur local'],systemDNS:['System DNS','DNS système'],
  currentDNS:['Current DNS','DNS actuel'],
  otherDNS:['Other DNS','Autre DNS'],noDNS:['No DNS announced','Aucun DNS annoncé'],
+ wireguardConflictShort:['WireGuard conflict','Conflit WireGuard'],
+ wireguardConflict:['DNS conflict with WireGuard','Conflit DNS avec WireGuard'],
+ wireguardConflictHint:['A WireGuard tunnel mixes its DNS with 127.0.0.1. Set an exclusive DNS priority on the WireGuard profile, or use split-DNS per domain.','Un tunnel WireGuard mélange ses DNS avec 127.0.0.1. Mettez une priorité DNS exclusive sur le profil WireGuard, ou utilisez du split-DNS par domaine.'],
  unverified:['Unverified','Non vérifié'],uncertain:['Status unconfirmed','État à confirmer'],
  connecting:['Contacting the service…','Connexion au service…'],
  waitingForService:['Waiting for the local service to respond…','En attente de la réponse du service local…'],
@@ -166,6 +169,7 @@ function resolverState(snapshot,pending,pollError,slowPoll,translate,language) {
  if(!Number.isFinite(health.checked_at)||age<0||age>150)return message('uncertain','checkingHint');
  if(health.state==='partial')return message('partial','partialHint');
  if(health.state!=='healthy')return message('uncertain','checkingHint');
+ if(preferences?.manage_system_dns!==false&&network?.route?.wireguard_conflict===true)return message('wireguardConflict','wireguardConflictHint','warning');
  if(relay)return {title:relay,hint:translate('relayActiveHint'),tone:'ready'};
  return message('on','ready','ready');
 }
@@ -186,6 +190,8 @@ function systemSummary(snapshot,translate) {
  const route=snapshot.network?.route;
  if(typeof route?.local_default!=='boolean')return translate('unverified');
  if(route.tailscale_override)return 'Tailscale';
+ if(route.wireguard_conflict)return translate('wireguardConflictShort');
+ if(route.wireguard_override)return 'WireGuard';
  if(route.local_default)return engineStarted(snapshot.status)?'KORBEN DNS':'localhost';
  return translate(route.default_servers?.length?'otherDNS':'noDNS');
 }
