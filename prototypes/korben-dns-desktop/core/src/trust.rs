@@ -274,7 +274,7 @@ pub fn user(cache: &Paths, pem: &str, enable: bool) -> Result<Value> {
     {
         let profiles = nss_profiles();
         if !profiles.is_empty() && !Path::new("/usr/bin/certutil").exists() {
-            return Err("Install the distribution package libnss3-tools (Debian/Ubuntu) or nss-tools (Fedora) for Firefox certificate enrollment".into());
+            return Err("Install the distribution package libnss3-tools (Debian/Ubuntu), nss-tools (Fedora), or mozilla-nss-tools (openSUSE) for Firefox certificate enrollment".into());
         }
         // Explicit action by the user; enroll only this app's constrained CA.
         for profile in profiles {
