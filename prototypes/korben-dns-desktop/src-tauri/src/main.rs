@@ -12,6 +12,48 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 static SESSION_OPENED: AtomicBool = AtomicBool::new(false);
+const PATREON_URL: &str = "https://www.patreon.com/Korben";
+const KORBEN_SITE_URL: &str = "https://korben.info";
+
+#[tauri::command]
+fn open_support_url(target: Option<String>) -> Result<()> {
+    let url = match target.as_deref() {
+        None | Some("patreon") => PATREON_URL,
+        Some("site") => KORBEN_SITE_URL,
+        _ => return Err("Unsupported link target".into()),
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = std::process::Command::new(os::windows::system_dir().join("rundll32.exe"));
+        c.args(["url.dll,FileProtocolHandler", url]);
+        os::hide_console(&mut c);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let bin = if std::path::Path::new("/usr/bin/xdg-open").is_file() {
+            "/usr/bin/xdg-open"
+        } else {
+            "xdg-open"
+        };
+        let mut c = std::process::Command::new(bin);
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("/usr/bin/open");
+        c.arg(url);
+        c
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 fn startup_dns(app: &tauri::AppHandle) -> bool {
     // User-owned UI preference; privileged services never read this path.
@@ -588,6 +630,7 @@ fn main() {
             hide,
             quit,
             copy,
+            open_support_url,
             resize
         ])
         .setup(|app| {

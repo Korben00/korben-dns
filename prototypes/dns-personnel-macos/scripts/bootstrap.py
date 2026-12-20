@@ -5,6 +5,7 @@ import html
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -65,10 +66,15 @@ def run(args, cwd=None, output=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--project", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--arch", choices=["arm64", "x86_64"], default="arm64")
+    parser.add_argument("--target")
     parser.add_argument("--force", action="store_true", help="Rebuild even matching private dependency stamps")
     args = parser.parse_args()
+    arch = args.arch
+    target = args.target or portable_deps.default_target(arch)
+    cross_args = [f"--host={arch}-apple-darwin", f"--build={platform.machine()}-apple-darwin"] if arch != platform.machine() else []
     project = args.project.resolve()
-    runtime = project / ".runtime"
+    runtime = portable_deps.runtime_dir(project, arch)
     runtime.mkdir(parents=True, exist_ok=True)
     build = project / "vendor-build"
     build.mkdir(exist_ok=True)
@@ -76,8 +82,8 @@ def main():
     # Compiled configure/OpenSSL metadata must not retain a developer's path.
     with tempfile.TemporaryDirectory(prefix="korben-dns-native-", dir="/private/tmp") as temporary:
         work = portable_deps.anonymous_workspace(Path(temporary))
-        prefixes = portable_deps.build_dependencies(project, work, force=args.force)
-        env = portable_deps.environment(work)
+        prefixes = portable_deps.build_dependencies(project, work, force=args.force, arch=arch, target=target)
+        env = portable_deps.environment(work, arch=arch, target=target)
         # Unbound records its configure arguments in the executable. Xcode
         # can be installed in a home directory; use an anonymous SDK alias.
         sdk = work / "MacOSX.sdk"
@@ -102,9 +108,9 @@ def main():
             patches = unbound_patches.apply(name, source)
             neutral = portable_deps.NEUTRAL_PREFIX / name
             prefix = work / "stage" / str(neutral).lstrip("/")
-            log = build / f"{name}-build.log"
+            log = build / f"{name}-{arch}-build.log"
             with log.open("w") as output:
-                configure = ["./configure", f"--prefix={neutral}", f"--with-ssl={prefixes['openssl']}", "--disable-shared", "--enable-static"]
+                configure = ["./configure", *cross_args, f"--prefix={neutral}", f"--with-ssl={prefixes['openssl']}", "--disable-shared", "--enable-static"]
                 if name == "unbound":
                     configure += [f"--with-libevent={prefixes['event']}", f"--with-libexpat={sdk}/usr", f"--with-libnghttp2={prefixes['http2']}"]
                 else:
@@ -124,7 +130,7 @@ def main():
             binaries = {}
             for binary in sorted(folder.iterdir()):
                 if binary.is_file() and binary.read_bytes()[:4] in (bytes.fromhex("cffaedfe"), bytes.fromhex("feedfacf")):
-                    info = portable_deps.validate_native(binary)
+                    info = portable_deps.validate_native(binary, arch=arch, target=target)
                     linked = subprocess.check_output(["/usr/bin/otool", "-L", str(binary)], text=True).splitlines()[1:]
                     if any(not line.strip().startswith(("/usr/lib/", "/System/Library/")) for line in linked):
                         raise RuntimeError(f"Private tool has an external dynamic dependency: {binary.name}")
@@ -132,12 +138,12 @@ def main():
             if not binaries or not licenses:
                 raise RuntimeError(f"Native tools or upstream license missing: {name}")
             metadata[name] = {"version": version, "url": url, "sha256": portable_deps.digest(archive),
-                              "signing_fingerprint": release_signatures.NLNET_LABS_KEY, "deployment_target": portable_deps.TARGET,
-                              "architecture": "arm64", "static_private_dependencies": True,
+                              "signing_fingerprint": release_signatures.NLNET_LABS_KEY, "deployment_target": target,
+                              "architecture": arch, "static_private_dependencies": True,
                               "build_policy": portable_deps.BUILD_POLICY, "prefix": str(neutral),
                               "binaries": binaries, "licenses": licenses,
                               "patches": patches}
-            print(f"Verified and built {name} {version}", flush=True)
+            print(f"Verified and built {name} {version} ({arch}, macOS {target})", flush=True)
         (runtime / "provenance.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 

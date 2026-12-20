@@ -73,6 +73,38 @@ fn validate_ca(paths: &Paths, file: &std::path::Path, pem: &[u8]) -> Result<()> 
     )?;
     Ok(())
 }
+#[cfg(not(windows))]
+const SYSTEM_CA_ANCHOR_PATHS: &[&str] = &[
+    "/usr/local/share/ca-certificates/korben-dns-local.crt",
+    "/etc/pki/trust/anchors/korben-dns-local.crt",
+    "/etc/ca-certificates/trust-source/anchors/korben-dns-local.crt",
+    "/etc/pki/ca-trust/source/anchors/korben-dns-local.crt",
+];
+
+#[cfg(not(windows))]
+fn select_system_ca_folder(
+    has_update_ca_certificates: bool,
+    has_update_ca_trust: bool,
+    has_suse_anchors: bool,
+    has_arch_anchors: bool,
+) -> Option<&'static Path> {
+    if has_update_ca_certificates {
+        if has_suse_anchors {
+            Some(Path::new("/etc/pki/trust/anchors"))
+        } else {
+            Some(Path::new("/usr/local/share/ca-certificates"))
+        }
+    } else if has_update_ca_trust {
+        if has_arch_anchors {
+            Some(Path::new("/etc/ca-certificates/trust-source/anchors"))
+        } else {
+            Some(Path::new("/etc/pki/ca-trust/source/anchors"))
+        }
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::needless_return)]
 pub fn system(enable: bool) -> Result<Value> {
     if !os::privileged() {
@@ -94,8 +126,9 @@ pub fn system(enable: bool) -> Result<Value> {
                 let v: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
                 let path =
                     PathBuf::from(v["path"].as_str().ok_or("Trust enrollment path missing")?);
-                if (path == Path::new("/usr/local/share/ca-certificates/korben-dns-local.crt")
-                    || path == Path::new("/etc/pki/ca-trust/source/anchors/korben-dns-local.crt"))
+                if SYSTEM_CA_ANCHOR_PATHS
+                    .iter()
+                    .any(|allowed| path == Path::new(allowed))
                     && fs::read(&path)
                         .is_ok_and(|b| fingerprint(&b) == v["fingerprint"].as_str().unwrap_or(""))
                 {
@@ -109,15 +142,13 @@ pub fn system(enable: bool) -> Result<Value> {
         let file = p.state.join("tls/ca.pem");
         let pem = read_bounded(&file, 65536)?;
         validate_ca(&p, &file, &pem)?;
-        let folder = if Path::new("/usr/sbin/update-ca-certificates").exists() {
-            Path::new("/usr/local/share/ca-certificates")
-        } else if Path::new("/usr/bin/update-ca-trust").exists() {
-            Path::new("/etc/pki/ca-trust/source/anchors")
-        } else {
-            return Err(
-                "System certificate installation is unavailable on this distribution".into(),
-            );
-        };
+        let folder = select_system_ca_folder(
+            Path::new("/usr/sbin/update-ca-certificates").exists(),
+            Path::new("/usr/bin/update-ca-trust").exists(),
+            Path::new("/etc/pki/trust/anchors").is_dir(),
+            Path::new("/etc/ca-certificates/trust-source/anchors").is_dir(),
+        )
+        .ok_or("System certificate installation is unavailable on this distribution")?;
         fs::create_dir_all(folder).map_err(|e| e.to_string())?;
         let path = folder.join("korben-dns-local.crt");
         atomic_write(&path, &pem)?;
@@ -349,5 +380,31 @@ X509v3 Name Constraints: critical
         ] {
             assert!(!super::local_profile(&invalid));
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn selects_system_ca_anchor_folder_per_linux_family() {
+        use std::path::Path;
+        assert_eq!(
+            super::select_system_ca_folder(true, false, false, false),
+            Some(Path::new("/usr/local/share/ca-certificates"))
+        );
+        assert_eq!(
+            super::select_system_ca_folder(true, false, true, false),
+            Some(Path::new("/etc/pki/trust/anchors"))
+        );
+        assert_eq!(
+            super::select_system_ca_folder(false, true, false, false),
+            Some(Path::new("/etc/pki/ca-trust/source/anchors"))
+        );
+        assert_eq!(
+            super::select_system_ca_folder(false, true, false, true),
+            Some(Path::new("/etc/ca-certificates/trust-source/anchors"))
+        );
+        assert_eq!(
+            super::select_system_ca_folder(false, false, false, false),
+            None
+        );
     }
 }

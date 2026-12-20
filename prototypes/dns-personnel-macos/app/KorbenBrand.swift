@@ -5,6 +5,8 @@ enum KorbenBrand {
     // Korben theme: --background-color-hero and the original orange mascot.
     static let blue = Color(red: 85 / 255, green: 109 / 255, blue: 141 / 255)
     static let orange = Color(red: 1, green: 123 / 255, blue: 16 / 255)
+    static let patreonURL = URL(string: "https://www.patreon.com/Korben")!
+    static let siteURL = URL(string: "https://korben.info")!
     static let mascot = Bundle.main.url(forResource: "mascot", withExtension: "pdf").flatMap { NSImage(contentsOf: $0) }
     static func readableBlue(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 159 / 255, green: 186 / 255, blue: 220 / 255) : blue

@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/assets/mascot.svg" width="112" alt="Korben mascot"></p>
 <h1 align="center">KORBEN DNS</h1>
 <p align="center"><strong>Votre DNS. Votre ordinateur. Vos règles.</strong><br>Personal recursive DNS for macOS, Windows and Linux.</p>
-<p align="center">Sources 0.8.31 · Source available · Noncommercial use</p>
+<p align="center">Sources 0.8.32 · Source available · Noncommercial use</p>
 
 KORBEN DNS donne à votre ordinateur son propre résolveur récursif. Unbound interroge
 les autorités DNS directement, avec DNSSEC et une copie locale vérifiée de la
@@ -36,7 +36,7 @@ racine. L’app vit dans la barre de menus ou la zone de notification.
 |---|---|
 | [![Noms locaux sur Mac](docs/assets/domains-fr.png)](docs/assets/domains-fr.png) | [![Blocages et listes sur Mac](docs/assets/filters-fr.png)](docs/assets/filters-fr.png) |
 
-Captures macOS 0.8.31 avec des données d’exemple. Cliquez pour agrandir.
+Captures macOS 0.8.32 avec des données d’exemple. Cliquez pour agrandir.
 
 ## Que se passe-t-il à l’arrêt ou en cas de panne ?
 
@@ -69,7 +69,7 @@ ni disponibilité permanente, ni contournement de tous les blocages.
 Pour travailler sur la version publiée, partez du tag et vérifiez les versions :
 
 ```sh
-git clone --branch v0.8.31 --depth 1 https://github.com/Korben00/korben-dns.git
+git clone --branch v0.8.32 --depth 1 https://github.com/Korben00/korben-dns.git
 cd korben-dns
 python3 prototypes/korben_dns_version.py --check
 ```

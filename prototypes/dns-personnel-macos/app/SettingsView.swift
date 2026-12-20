@@ -8,7 +8,7 @@ import ServiceManagement
 typealias LocalViewState<Value> = SwiftUI.State<Value>
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, domains, filters, activity, advanced
+    case general, domains, filters, activity, advanced, support
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -17,6 +17,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .filters: return L("Filtres")
         case .activity: return L("Activité")
         case .advanced: return L("À propos et aide")
+        case .support: return L("Soutenir")
         }
     }
     var icon: String {
@@ -26,6 +27,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .filters: return "line.3.horizontal.decrease.circle"
         case .activity: return "waveform.path.ecg"
         case .advanced: return "slider.horizontal.3"
+        case .support: return "heart.fill"
         }
     }
     var subtitle: String {
@@ -35,6 +37,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .filters: return L("Choisissez les domaines à bloquer et ceux à toujours autoriser.")
         case .activity: return L("Vérifiez la connexion et observez les réponses du moteur.")
         case .advanced: return L("La version de l’app et de l’aide en cas de problème.")
+        case .support: return L("Un projet indépendant, gratuit et sans publicité.")
         }
     }
 }
@@ -391,6 +394,7 @@ struct SettingsView: View {
                     case .filters: DNSFiltersView(model: model)
                     case .activity: activity
                     case .advanced: advanced
+                    case .support: support
                     }
                 }.padding(28).frame(maxWidth: .infinity, alignment: .leading)
             }.id(model.settingsPage).background(Color(nsColor: .windowBackgroundColor))
@@ -830,6 +834,39 @@ struct SettingsView: View {
                     }
                     Spacer(); Button(L("Désinstaller…"), role: .destructive) { model.confirmingRemoval = true }.disabled(!model.installed || model.busy)
                 }
+            }
+        }
+    }
+
+    private var support: some View {
+        Group {
+            SettingsCard("") {
+                HStack(spacing: 16) {
+                    if let mascot = KorbenBrand.mascot { Image(nsImage: mascot).resizable().scaledToFit().frame(width: 54, height: 54).accessibilityHidden(true) }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L("Fait avec ❤️ par Korben")).font(.system(size: 17, weight: .bold))
+                        Text("korben.info · Patreon").font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                }
+                Text(L("KORBEN DNS est développé et maintenu de manière indépendante, sans compte, sans pisteurs et sans abonnement obligatoire. Si l’application vous est utile au quotidien, vous pouvez soutenir son développement et les projets Korben sur Patreon."))
+                    .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button(L("Soutenir sur Patreon"), systemImage: "heart.fill") { NSWorkspace.shared.open(KorbenBrand.patreonURL) }
+                        .buttonStyle(.borderedProminent)
+                    Button(L("Visiter korben.info"), systemImage: "safari") { NSWorkspace.shared.open(KorbenBrand.siteURL) }
+                    Button(L("Copier le lien"), systemImage: "doc.on.doc") { model.copy(KorbenBrand.patreonURL.absoluteString) }
+                }
+                SettingsNote(text: L("Chaque contribution aide à financer les certificats de signature, les serveurs de test, la maintenance multiplateforme et les prochaines évolutions."))
+            }
+            SettingsCard(L("Transparence")) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L("Gratuit et complet")).font(.system(size: 13, weight: .medium))
+                    Text(L("Toutes les fonctionnalités sont incluses sans restriction ni compte.")).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Divider()
+                SettingsValueRow(title: "Patreon", value: KorbenBrand.patreonURL.absoluteString, copy: { model.copy(KorbenBrand.patreonURL.absoluteString) })
+                Divider()
+                SettingsValueRow(title: L("Site web"), value: KorbenBrand.siteURL.absoluteString, copy: { model.copy(KorbenBrand.siteURL.absoluteString) })
             }
         }
     }

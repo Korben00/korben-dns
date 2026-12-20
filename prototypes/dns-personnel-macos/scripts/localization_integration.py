@@ -41,8 +41,8 @@ with tempfile.TemporaryDirectory(prefix="korben-language-", dir="/private/tmp") 
             assert result["language"] == expected, result
             assert result["language_cases"] == ["fr", "fr", "en", "en", "en", "fr"], result
             assert result["empty_languages"] == "en"
-            assert result["pages"] == (["Général", "Domaines privés", "Filtres", "Activité", "À propos et aide"]
-                    if expected == "fr" else ["General", "Private domains", "Filters", "Activity", "About and help"]), result
+            assert result["pages"] == (["Général", "Domaines privés", "Filtres", "Activité", "À propos et aide", "Soutenir"]
+                    if expected == "fr" else ["General", "Private domains", "Filters", "Activity", "About and help", "Support"]), result
             assert result["copy_label"] == ("Copier 127.0.0.1" if expected == "fr" else "Copy 127.0.0.1")
             assert result["connecting"] == ("Activation en cours…" if expected == "fr" else "Connecting…")
             if expected == "en":

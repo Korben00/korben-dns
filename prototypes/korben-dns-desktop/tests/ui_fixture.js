@@ -34,5 +34,6 @@ window.__TAURI__={event:{listen:async()=>()=>{}},core:{invoke:async(name,args={}
   return structuredClone(fixture);
  }
  if(name==='refresh_filters')return structuredClone(fixture);
+ if(name==='open_support_url')return true;
  return true;
 }}};

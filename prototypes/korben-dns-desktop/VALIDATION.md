@@ -1,5 +1,45 @@
 # KORBEN DNS — validation
 
+## Sortie multi-OS 0.8.32 — macOS build 50 (Apple Silicon & Intel), Windows x64 et Linux x86-64/ARM64
+
+Cette version aligne les numéros de version sur tous les systèmes, ajoute le
+paquet macOS Intel (`x86_64`, macOS 14+) et intègre les correctifs validés en
+VM sur l’ensemble des grandes distributions Linux :
+
+- **macOS Intel (`x86_64`, macOS 14.0+)** : compilation croisée statique sur Mac
+  Apple Silicon (`portable_deps.py`, `bootstrap.py`, `build.py --arch x86_64`)
+  pour OpenSSL, libevent, nghttp2, Unbound, ldns, `dns-personnel`,
+  `korben-dns-bridge`, `DNSPersonnel` et `dns-network`. Tous les binaires sont
+  vérifiés en `x86_64`, `minos=14.0`, signés Developer ID et notarisés Apple.
+- **Matrice Linux multi-distributions** : validé de bout en bout en VM sur
+  Debian 13.7, Debian 12 (systemd-resolved, Raspberry Pi OS / NetworkManager et
+  `/etc/resolv.conf` statique), Ubuntu 26.04, Ubuntu 24.04 (base Linux Mint 22),
+  Ubuntu 22.04 (base Linux Mint 21), Fedora 43 (SELinux Enforcing), openSUSE
+  Leap 16.1 (SELinux Enforcing) et Arch Linux (base Omarchy) :
+  - **Menu « Internet »** : fichier `.desktop` dédié (`Categories=Network;`,
+    `GenericName`, `Comment` et `Keywords` en français et anglais) validé par
+    `desktop-file-validate`.
+  - **Fedora 43 Btrfs (`/` en `0775 root:root`)** : `ipc/peer.rs` accepte le bit
+    écriture groupe uniquement pour `uid == 0 && gid == 0`.
+  - **Compatibilité glibc 2.35 (Ubuntu 22.04 / Mint 21 / EL9)** : désactivation
+    d’`arc4random*` à la compilation d’Unbound sous Linux (zéro symbole
+    `GLIBC >= 2.35`).
+  - **Ubuntu 22.04 (`systemd 249` + `systemd-networkd` DHCP)** : bascule sur la
+    politique globale `90-korben-dns.conf` (`DNS=127.0.0.1 ::1`, `Domains=~.`)
+    et `default-route no` sur le lien lorsque `resolvectl dns` fusionne le DNS
+    DHCP, avec restauration complète à l’arrêt.
+  - **`/etc/resolv.conf` statique** : `network.py` ignore le lien symbolique
+    `/sbin/resolvconf -> /usr/bin/resolvectl` lorsque `systemd-resolved` est
+    inactif ; `-/run/resolvconf` ajouté à `korben-dns.service`.
+  - **openSUSE Leap 16** : ajout de `/usr/bin/pkexec` aux dépendances RPM.
+  - **Magasins CA système DoH** : prise en charge des quatre familles Linux
+    (Debian/Ubuntu/Mint/RPi OS, openSUSE `/etc/pki/trust/anchors`, Arch/Omarchy
+    `/etc/ca-certificates/trust-source/anchors`, Fedora/RHEL).
+- **Mention Korben & onglet Soutenir** : ajout de « Fait avec ❤️ par Korben ·
+  Soutenez-moi » (liens vers `korben.info` et `patreon.com/Korben`) sur l’écran
+  principal et de l’onglet « Soutenir » dans les réglages (macOS, Windows et
+  Linux, FR et EN).
+
 ## Sortie multi-OS 0.8.31 — macOS build 49, Windows x64 et Linux x86-64/ARM64
 
 Cette version aligne les numéros de version sur les trois systèmes et corrige

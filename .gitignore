@@ -4,10 +4,12 @@ __pycache__/
 node_modules/
 target/
 dist/
+dist-*/
 stage/
 evidence/
 vendor-build/
 .runtime/
+.runtime-*/
 state/
 state-*/
 tmp/

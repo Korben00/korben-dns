@@ -16,6 +16,7 @@
           "ca-certificates",
           "libnss3-tools"
         ],
+        "desktopTemplate": "../packaging/korben-dns.desktop",
         "preRemoveScript": "../packaging/linux-prerm.sh",
         "postInstallScript": "../packaging/linux-postinst.sh",
         "files": {
@@ -29,10 +30,12 @@
           "libayatana-appindicator3.so.1()(64bit)",
           "python3",
           "polkit",
+          "/usr/bin/pkexec",
           "curl",
           "ca-certificates",
           "/usr/bin/certutil"
         ],
+        "desktopTemplate": "../packaging/korben-dns.desktop",
         "preRemoveScript": "../packaging/linux-prerm.sh",
         "postInstallScript": "../packaging/linux-postinst.sh",
         "files": {

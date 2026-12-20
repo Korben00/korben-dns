@@ -32,6 +32,13 @@ pub(super) fn identify(stream: &TcpStream, _: &Hello, owner: &str) -> Option<Ide
 }
 
 #[cfg(target_os = "linux")]
+fn trusted_root_mode(uid: u32, gid: u32, mode: u32, is_symlink: bool) -> bool {
+    // Allow root:root 0775 (used by Fedora Btrfs root '/') while still
+    // rejecting world-writable or non-root-group-writable paths and symlinks.
+    uid == 0 && !is_symlink && mode & 0o002 == 0 && (mode & 0o020 == 0 || gid == 0)
+}
+
+#[cfg(target_os = "linux")]
 fn installed_image(process: &std::path::Path, expected: &str) -> bool {
     use std::{fs, os::unix::fs::MetadataExt, path::Path};
     let expected = Path::new(expected);
@@ -43,7 +50,12 @@ fn installed_image(process: &std::path::Path, expected: &str) -> bool {
         let Ok(metadata) = fs::symlink_metadata(path) else {
             return false;
         };
-        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 || metadata.is_symlink() {
+        if !trusted_root_mode(
+            metadata.uid(),
+            metadata.gid(),
+            metadata.mode(),
+            metadata.is_symlink(),
+        ) {
             return false;
         }
         if path == expected
@@ -123,6 +135,17 @@ mod tests {
         assert!(!desktop.allows(&attach(24)));
         assert!(desktop.allows(&Request::Start));
         assert!(desktop.allows(&Request::Certificate));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_group_writable_ancestor_is_allowed_only_for_root_gid() {
+        assert!(trusted_root_mode(0, 0, 0o40755, false));
+        assert!(trusted_root_mode(0, 0, 0o40775, false));
+        assert!(!trusted_root_mode(0, 1000, 0o40775, false));
+        assert!(!trusted_root_mode(0, 0, 0o40777, false));
+        assert!(!trusted_root_mode(1000, 0, 0o40755, false));
+        assert!(!trusted_root_mode(0, 0, 0o120755, true));
     }
 
     #[test]

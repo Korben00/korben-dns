@@ -154,6 +154,15 @@ def main():
                 configure+=['--with-libevent='+('no' if windows else str(deps/'event')),'--with-libnghttp2='+str(deps/'http2'),'--without-pyunbound','--without-pythonmodule']
             else: configure+=['--with-examples','--disable-dane']
             extra={'LDFLAGS': '-static -static-libgcc' if windows else env.get('LDFLAGS',''), 'LIBS':'-lws2_32 -lcrypt32 -lbcrypt -liphlpapi' if windows else ''}
+            if not windows and name=='unbound':
+                # Avoid GLIBC_2.36 arc4random* symbols so Linux packages stay
+                # compatible with glibc 2.34/2.35 (Ubuntu 22.04 LTS, RHEL/Rocky 9).
+                extra.update(
+                    ac_cv_func_arc4random='no',
+                    ac_cv_func_arc4random_uniform='no',
+                    ac_cv_func_arc4random_buf='no',
+                    ac_cv_func_arc4random_addrandom='no',
+                )
             build(name,archive,prefix,configure,extra=extra)
     if windows:
         version,digest=release_signatures.CURL_RELEASE;url=f'https://curl.se/download/curl-{version}.tar.gz'

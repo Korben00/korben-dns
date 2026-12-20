@@ -44,6 +44,9 @@ export const homeStrings = {
  restoredDNS:['Network DNS settings confirmed.','Réglages DNS du réseau confirmés.'],
  quitOptions:['Disabling or quitting automatically restores network DNS.','Désactiver ou quitter rétablit automatiquement les DNS du réseau.'],
  inspecting:['Checking network interfaces…','Vérification des interfaces réseau…'],
+ madeWithLove:['Made with ❤️ by Korben','Fait avec ❤️ par Korben'],
+ madeWithLovePrefix:['Made with ❤️ by','Fait avec ❤️ par'],
+ supportMe:['Support me','Soutenez-moi'],
 };
 
 export const canRestore = snapshot => snapshot.installed===true&&snapshot.owner_matches===true;
@@ -246,5 +249,6 @@ export function renderHome({snapshot,pending,busy,editable,slowPoll=false,pollEr
   <footer><button id="test" class="primary" ${!powerConfirmed(snapshot,true)||locked||testResult?.pending?'disabled':''}>${esc(t('test'))}</button>
    <button id="quit" class="subtle" ${busy||pending?'disabled':''}>${esc(t('quit'))}</button></footer>
   ${recovery?`<button id="restore" class="subtle" ${busy?'disabled':''}>${esc(t('restoreNetwork'))}</button>`:canRestore(snapshot)?`<p class="caption">${esc(t('quitOptions'))}</p>`:''}
+  <p class="home-credit"><span>${esc(t('madeWithLovePrefix'))}</span><button id="home-site" class="credit-site" data-open-support="site">Korben</button>·<button id="home-support" class="credit-link" data-open-support="patreon">${esc(t('supportMe'))}</button></p>
  </main>`;
 }

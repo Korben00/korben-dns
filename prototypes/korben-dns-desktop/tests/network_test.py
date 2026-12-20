@@ -87,6 +87,36 @@ class NetworkTests(unittest.TestCase):
   with self.ctx():
    network.activate(self.state);assert self.dns['eth0']==network.LOCAL
    network.restore(self.state);assert self.dns['eth0']==['192.168.1.1'];assert self.domains['eth0']==['lan'];assert self.defaults['eth0']==['yes']
+ def test_merged_dhcp_dns_on_older_resolved_uses_global_override_and_restores(self):
+  restarts=[]
+  def merged_run(*args,**kw):
+   if args[:3]==('systemctl','is-active','systemd-resolved'):return 'active'
+   if args==('systemctl','restart','systemd-resolved'):
+    restarts.append(args)
+    if network.RESOLVED_PIN.exists():
+     self.dns['global']=list(network.LOCAL);self.domains['global']=['~.']
+    else:
+     self.dns.pop('global',None);self.domains.pop('global',None)
+    return ''
+   if args[:2]==('resolvectl','revert'):
+    self.dns[args[2]]=['192.168.1.1'];return ''
+   if args[:2]==('resolvectl','dns'):
+    # Emulate systemd 249 + systemd-networkd DHCP appending the DHCP server.
+    self.dns[args[2]]=list(args[3:])+['192.168.1.1'];return ''
+   return self.fake_run(*args,**kw)
+  with self.ctx(),patch.object(network,'links',lambda:[{'ifname':'eth0'}]),patch.object(network,'run',merged_run):
+   network.activate(self.state)
+   assert self.dns['global']==network.LOCAL and self.domains['global']==['~.']
+   assert self.defaults['eth0']==['no']
+   assert network.route_info()['local_default'] is True
+   assert len(restarts)==1
+   # Periodic pass stays idempotent without restarting resolved again.
+   network.activate(self.state)
+   assert len(restarts)==1
+   network.restore(self.state)
+   assert self.defaults['eth0']==['yes']
+   assert 'global' not in self.dns
+   assert not network.RESOLVED_PIN.exists()
  def test_repeated_activation_preserves_original_and_avoids_rewrites(self):
   with self.ctx():
    network.activate(self.state);n=len(self.writes);network.activate(self.state);assert len(self.writes)==n
@@ -282,4 +312,20 @@ class WireGuardRouteTests(unittest.TestCase):
   with patch.object(network,'RESOLV',self.resolv),patch.object(network,'RESOLVCONF_DIRS',(rdir,)),patch.object(network,'run',fake_run),patch.object(network.shutil,'which',lambda k:None):
    route=network.route_info()
   assert route['wireguard_override'] is True and route['wireguard_conflict'] is True
+ def test_resolvconf_symlink_to_resolvectl_falls_back_to_static_resolv_conf(self):
+  self.resolv.write_text('nameserver 192.168.5.2\n')
+  fake_bin=self.state/'bin';fake_bin.mkdir()
+  resolvectl=fake_bin/'resolvectl';resolvectl.write_text('#!/bin/sh\n')
+  resolvconf=fake_bin/'resolvconf';resolvconf.symlink_to(resolvectl)
+  def fake_run(*args,**kw):
+   if args[:3]==('systemctl','is-active','systemd-resolved'):return 'inactive'
+   raise AssertionError(f'Unexpected command: {args}')
+  with patch.object(network,'RESOLV',self.resolv),patch.object(network,'run',fake_run),patch.object(network.shutil,'which',lambda k:str(resolvconf) if k=='resolvconf' else (str(resolvectl) if k=='resolvectl' else None)):
+   assert network.has_resolvconf() is False
+   receipt=network.activate(self.state)
+   assert receipt=={'applied':True,'changed':True}
+   assert json.loads((self.state/'network.json').read_text())['provider']=='file'
+   assert 'nameserver 127.0.0.1' in self.resolv.read_text()
+   network.restore(self.state)
+   assert self.resolv.read_text()=='nameserver 192.168.5.2\n'
 if __name__=='__main__':unittest.main()

@@ -355,3 +355,35 @@ test('the window stays hidden at login by default and the setting toggles throug
  await ui.click('login-window');await settle();
  assert.deepEqual(calls,[{enabled:true},{enabled:false}]);
 });
+
+test('home credit and support tab render in French and English and invoke open_support_url',async context=>{
+ const ui=await desktop(context);
+ ui.elements['#toast']={classList:{add(){},remove(){}}};
+ const opened=[];let copied='';
+ ui.handlers.open_support_url=args=>{opened.push(args?.target);return true;};
+ ui.handlers.copy=({value})=>{copied=value;return true;};
+ assert.match(ui.html,/Fait avec ❤️ par/);
+ assert.match(ui.html,/id="home-site"[^>]*>Korben/);
+ assert.match(ui.html,/Soutenez-moi/);
+ await ui.click('home-site',{openSupport:'site'});
+ await ui.click('home-support',{openSupport:'patreon'});
+ assert.deepEqual(opened,['site','patreon']);
+ await ui.click('',{page:'support'});
+ assert.match(ui.html,/Soutenir sur Patreon/);
+ assert.match(ui.html,/Visiter korben\.info/);
+ assert.match(ui.html,/https:\/\/www\.patreon\.com\/Korben/);
+ assert.match(ui.html,/https:\/\/korben\.info/);
+ assert.doesNotMatch(ui.html,/notice warning/);
+ await ui.click('support-open',{openSupport:'patreon'});
+ await ui.click('support-site',{openSupport:'site'});
+ assert.deepEqual(opened,['site','patreon','patreon','site']);
+ await ui.click('support-copy',{copy:'https://www.patreon.com/Korben'});
+ assert.equal(copied,'https://www.patreon.com/Korben');
+ ui.service.language='en';
+ ui.tick();await settle();
+ assert.match(ui.html,/Support on Patreon/);
+ assert.match(ui.html,/Visit korben\.info/);
+ await ui.click('',{page:'home'});
+ assert.match(ui.html,/Made with ❤️ by/);
+ assert.match(ui.html,/Support me/);
+});

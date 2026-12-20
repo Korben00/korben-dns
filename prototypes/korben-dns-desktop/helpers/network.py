@@ -214,10 +214,38 @@ def routing_domains(record):
     # "~." routes every name to this link; DHCP search domains stay usable.
     return [d for d in record["domains"] if d != "~."] + ["~."]
 
+def apply_resolved_global(name):
+    # On older systemd-resolved (e.g. systemd 249 / Ubuntu 22.04) paired with
+    # systemd-networkd DHCP, `resolvectl dns <link>` appends to DHCP DNS instead
+    # of replacing it. Activate the global drop-in and remove default-route from
+    # the link so all public queries route exclusively to 127.0.0.1 / ::1.
+    pin_resolved()
+    if (set(link_values("dns").get("global", [])) != set(LOCAL) or
+            "~." not in link_values("domain").get("global", [])):
+        run("systemctl", "restart", "systemd-resolved")
+    run("resolvectl", "revert", name, check=False)
+    run("resolvectl", "default-route", name, "no")
+
 def apply_resolved(name, record):
     run("resolvectl", "dns", name, *LOCAL)
+    if set(link_values("dns").get(name, [])) != set(LOCAL):
+        record["global_override"] = True
+        apply_resolved_global(name)
+        return
+    record.pop("global_override", None)
     run("resolvectl", "domain", name, *routing_domains(record))
     run("resolvectl", "default-route", name, "yes")
+
+def has_resolvconf():
+    path = shutil.which("resolvconf")
+    if not path:
+        return False
+    # systemd-resolved ships a /sbin/resolvconf -> /usr/bin/resolvectl
+    # compatibility symlink that fails whenever systemd-resolved is inactive.
+    try:
+        return Path(path).resolve().name != "resolvectl"
+    except OSError:
+        return False
 
 def activate(state):
     """Points the system at the local resolver.
@@ -243,6 +271,14 @@ def activate(state):
                 if record is None:
                     record = {"interface": name, "dns": current.get(name, []), "domains": domains.get(name, []), "default": defaults.get(name, ["no"])[0]}
                     before["records"].append(record)
+                elif record.get("global_override"):
+                    if (set(current.get("global", [])) == set(LOCAL) and
+                            "~." in domains.get("global", []) and
+                            defaults.get(name) == ["no"]):
+                        continue
+                    apply_resolved_global(name)
+                    reapplied = True
+                    continue
                 else:
                     # Values reset by the network manager become what restore brings back.
                     if set(current.get(name, [])) != set(LOCAL) and record["dns"] != current.get(name, []):
@@ -254,6 +290,7 @@ def activate(state):
                 if changed: save(snapshot, before)
                 if set(current.get(name, [])) == set(LOCAL) and domains.get(name, []) == routing_domains(record) and defaults.get(name) == ["yes"]: continue
                 apply_resolved(name, record)
+                if record.get("global_override"): save(snapshot, before)
                 reapplied = True
             return {"applied": True, "changed": reapplied}
         if before["provider"] == "file":
@@ -307,11 +344,17 @@ def activate(state):
         pin_resolved()
         for record in records:
             apply_resolved(record["interface"], record)
+        if any(record.get("global_override") for record in records):
+            save(snapshot, {"provider": "resolved", "records": records})
     elif nm:
         raise RuntimeError("No active physical network connection was found")
-    elif shutil.which("resolvconf"):
+    elif has_resolvconf():
         save(snapshot, {"provider": "resolvconf", "records": []})
-        run("resolvconf", "-a", "lo.korben-dns", input="nameserver 127.0.0.1\nnameserver ::1\n")
+        try:
+            run("resolvconf", "-a", "lo.korben-dns", input="nameserver 127.0.0.1\nnameserver ::1\n")
+        except Exception:
+            snapshot.unlink(missing_ok=True)
+            raise
     else:
         path = RESOLV
         if path.is_symlink(): raise RuntimeError("The system resolver is managed by an unsupported network service")
@@ -371,6 +414,13 @@ def restore_resolved(data):
     for record in data["records"]:
         name = record["interface"]
         if name not in active: continue
+        if record.get("global_override"):
+            current_default = link_values("default-route").get(name)
+            if current_default == ["no"] and record["default"] != "no":
+                run("resolvectl", "default-route", name, record["default"])
+                if link_values("default-route").get(name) != [record["default"]]:
+                    raise RuntimeError("systemd-resolved did not confirm the restored default-route")
+            continue
         for key, applied, previous in (
             ("dns", LOCAL, record["dns"]),
             ("domain", routing_domains(record), record["domains"]),

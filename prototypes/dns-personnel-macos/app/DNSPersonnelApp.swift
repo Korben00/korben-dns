@@ -1604,6 +1604,15 @@ struct Popover: View {
                 Button(L("Quitter")) { NSApp.terminate(nil) }.buttonStyle(.borderless).disabled(model.busy)
                     .help(L("Quitter arrête le DNS et rend au Mac les DNS du réseau."))
             }.font(.caption).padding(.top, 16)
+            Divider().padding(.top, 12)
+            HStack(spacing: 4) {
+                Text(L("Fait avec ❤️ par")).foregroundStyle(.secondary)
+                Button("Korben") { NSWorkspace.shared.open(KorbenBrand.siteURL) }
+                    .buttonStyle(.plain).foregroundStyle(blue).fontWeight(.semibold)
+                Text("·").foregroundStyle(.secondary)
+                Button(L("Soutenez-moi")) { NSWorkspace.shared.open(KorbenBrand.patreonURL) }
+                    .buttonStyle(.plain).foregroundStyle(KorbenBrand.orange).fontWeight(.semibold)
+            }.font(.system(size: 11)).padding(.top, 10)
         }.padding(22).frame(width: 360)
             .background(MenuBarWindowReader { model.menuBarWindow = $0 }.frame(width: 0, height: 0).accessibilityHidden(true))
             .background(scheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color(red: 0.99, green: 0.99, blue: 0.985))

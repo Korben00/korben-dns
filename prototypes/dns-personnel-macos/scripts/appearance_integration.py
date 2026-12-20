@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory(prefix="korben-appearance-", dir="/private/tmp"
         assert badges["delegated-dns-light"] == "delegated:Quad9" and badges["carrier-dns-light"] == "carrier", badges
         for name in ["inactive-light", "pending-light", "checking-dns-light", "recursive-degraded-light", "authority-refused-light", "authority-unreachable-light", "external-dns-light", "healthy-external-dns-light"]:
             assert badges[name] == "none", (name, badges[name])
-        assert len(result["settings_previews"]) == 11
+        assert len(result["settings_previews"]) == 12
         for item in result["settings_previews"]:
             assert (folder / (item["name"] + ".png")).stat().st_size > 5000
             assert item["width"] == (440 if item["name"].endswith("editor") else 900), item
