@@ -1,4 +1,8 @@
-# KORBEN DNS — macOS 0.8.30
+# KORBEN DNS — macOS 0.8.31
+
+La 0.8.31 (build 49) aligne la version macOS avec la sortie multi-OS Windows et
+Linux (fenêtre masquée au lancement à la connexion sur Windows et Linux, avec un
+réglage pour l’afficher, et corrections d’affichage sous Wayland).
 
 La 0.8.30 (build 48) aligne la version macOS avec la sortie multi-OS Windows et
 Linux (coexistence Windows ICS / WSL2 / Docker, dépendances RPM portables

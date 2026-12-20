@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "korben-dns-core"
-version = "0.8.30"
+version = "0.8.31"
 dependencies = [
  "dunce",
  "libc",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "korben-dns-desktop"
-version = "0.8.30"
+version = "0.8.31"
 dependencies = [
  "arboard",
  "korben-dns-core",
@@ -1935,6 +1935,7 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
+ "zbus",
 ]
 
 [[package]]

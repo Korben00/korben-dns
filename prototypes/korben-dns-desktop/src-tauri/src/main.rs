@@ -38,6 +38,53 @@ fn set_startup_dns(app: tauri::AppHandle, enabled: bool) -> Result<bool> {
     )?;
     Ok(enabled)
 }
+fn window_at_login(app: &tauri::AppHandle) -> bool {
+    // User-owned UI preference. Off by default: automatic launches stay in the tray.
+    let Ok(dir) = app.path().app_config_dir() else {
+        return false;
+    };
+    korben_dns_core::read_bounded(&dir.join("window-at-login.json"), 1024)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<bool>(&data).ok())
+        .unwrap_or(false)
+}
+#[tauri::command]
+fn set_window_at_login(app: tauri::AppHandle, enabled: bool) -> Result<bool> {
+    let _op = Operation::take()?;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    korben_dns_core::atomic_write(
+        &dir.join("window-at-login.json"),
+        if enabled { b"true" } else { b"false" },
+    )?;
+    Ok(enabled)
+}
+/// Waits for a StatusNotifier host, the D-Bus service that displays tray icons
+/// on Linux desktops. GNOME has none without an extension, and at login the
+/// shell can register its host shortly after autostart applications begin.
+#[cfg(target_os = "linux")]
+fn tray_host_appears(timeout: std::time::Duration) -> bool {
+    use zbus::{blocking::fdo::DBusProxy, names::BusName};
+    let Ok(connection) = zbus::blocking::Connection::session() else {
+        return false;
+    };
+    let Ok(proxy) = DBusProxy::new(&connection) else {
+        return false;
+    };
+    let Ok(name) = BusName::try_from("org.kde.StatusNotifierWatcher") else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if proxy.name_has_owner(name.clone()).unwrap_or(false) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
 use tauri_plugin_dialog::DialogExt;
 static MUTATING: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
@@ -144,6 +191,7 @@ fn with_app_settings(app: &tauri::AppHandle, mut snapshot: Value) -> Value {
     snapshot["app_version"] = json!(env!("CARGO_PKG_VERSION"));
     snapshot["autostart"] = json!(app.autolaunch().is_enabled().ok());
     snapshot["startup_dns"] = json!(startup_dns(app));
+    snapshot["window_at_login"] = json!(window_at_login(app));
     snapshot
 }
 #[tauri::command]
@@ -415,6 +463,19 @@ fn copy(value: String, state: tauri::State<'_, ClipboardState>) -> Result<()> {
         .set_text(value)
         .map_err(|e| e.to_string())
 }
+#[cfg(target_os = "linux")]
+fn is_wayland() -> bool {
+    if std::env::var("GDK_BACKEND")
+        .map(|v| v.eq_ignore_ascii_case("x11"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+}
 #[tauri::command]
 fn resize(app: tauri::AppHandle, settings: bool) -> Result<()> {
     if let Some(w) = app.get_webview_window("main") {
@@ -442,36 +503,59 @@ fn resize(app: tauri::AppHandle, settings: bool) -> Result<()> {
             420_f64.min(size.1),
         )))
         .map_err(|e| e.to_string())?;
+        if w.is_maximized().unwrap_or(false) {
+            return Ok(());
+        }
         w.set_size(tauri::LogicalSize::new(size.0, size.1))
             .map_err(|e| e.to_string())?;
-        if let Some(monitor) = monitor {
-            let area = monitor.work_area();
-            let outer = w.outer_size().map_err(|e| e.to_string())?;
-            let position = w.outer_position().map_err(|e| e.to_string())?;
-            let max_x = area.position.x + area.size.width as i32 - outer.width as i32;
-            let max_y = area.position.y + area.size.height as i32 - outer.height as i32;
-            w.set_position(tauri::PhysicalPosition::new(
-                position
-                    .x
-                    .clamp(area.position.x, max_x.max(area.position.x)),
-                position
-                    .y
-                    .clamp(area.position.y, max_y.max(area.position.y)),
-            ))
-            .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        let can_position = !is_wayland();
+        #[cfg(not(target_os = "linux"))]
+        let can_position = true;
+        if can_position {
+            if let Some(monitor) = monitor {
+                let area = monitor.work_area();
+                let outer = w.outer_size().map_err(|e| e.to_string())?;
+                let position = w.outer_position().map_err(|e| e.to_string())?;
+                let max_x = area.position.x + area.size.width as i32 - outer.width as i32;
+                let max_y = area.position.y + area.size.height as i32 - outer.height as i32;
+                w.set_position(tauri::PhysicalPosition::new(
+                    position
+                        .x
+                        .clamp(area.position.x, max_x.max(area.position.x)),
+                    position
+                        .y
+                        .clamp(area.position.y, max_y.max(area.position.y)),
+                ))
+                .map_err(|e| e.to_string())?;
+            }
         }
     }
     Ok(())
 }
 fn show(app: &tauri::AppHandle, settings: bool) {
     if let Some(w) = app.get_webview_window("main") {
+        #[cfg(target_os = "linux")]
+        let was_visible = w.is_visible().unwrap_or(false);
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        #[cfg(target_os = "linux")]
+        if is_wayland() && !was_visible && !w.is_maximized().unwrap_or(false) {
+            // Refresh GTK3/tao CSD headerbar input regions after showing a hidden Wayland window.
+            let _ = w.set_resizable(false);
+            let _ = w.set_resizable(true);
+        }
         let _ = w.emit("navigate", if settings { "general" } else { "home" });
     }
 }
 fn main() {
+    #[cfg(target_os = "linux")]
+    if is_wayland() && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // WebKitGTK's DMA-BUF renderer can stall GTK3/Wayland titlebar button
+        // input on recent GNOME/Mutter releases unless explicitly overridden.
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
     tauri::Builder::default()
         .manage(ClipboardState(std::sync::Mutex::new(None)))
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -499,6 +583,7 @@ fn main() {
             restore_network,
             autostart,
             set_startup_dns,
+            set_window_at_login,
             export_diagnostics,
             hide,
             quit,
@@ -506,6 +591,7 @@ fn main() {
             resize
         ])
         .setup(|app| {
+            #[cfg(not(target_os = "linux"))]
             let _ = resize(app.handle().clone(), false);
             let fr = os::french(&os::current_language());
             let open = MenuItem::with_id(
@@ -596,13 +682,33 @@ fn main() {
                     }
                 })
                 .build(app);
-            // GNOME and other Linux shells may have no StatusNotifier host. A visible
-            // window remains available, including on startup, in that situation.
-            if cfg!(target_os = "linux")
-                || tray_result.is_err()
+            // A launch at login stays in the tray unless the user asked for the
+            // window or no tray icon can be shown.
+            if tray_result.is_err()
                 || !std::env::args().any(|v| v == "--background")
+                || window_at_login(app.handle())
             {
                 show(app.handle(), false);
+                #[cfg(target_os = "linux")]
+                let _ = resize(app.handle().clone(), false);
+            } else {
+                // GNOME and other Linux shells may have no StatusNotifier host. The
+                // window then remains the only way into the app, so it opens.
+                #[cfg(target_os = "linux")]
+                {
+                    let handle = app.handle().clone();
+                    std::thread::spawn(move || {
+                        if !tray_host_appears(std::time::Duration::from_secs(10)) {
+                            show(&handle, false);
+                            let _ = resize(handle.clone(), false);
+                        }
+                    });
+                }
+            }
+            // An entry written by an earlier version may lack --background or point
+            // to a former path. Rewrite it only if the user kept it enabled.
+            if app.autolaunch().is_enabled().unwrap_or(false) {
+                let _ = app.autolaunch().enable();
             }
             Ok(())
         })

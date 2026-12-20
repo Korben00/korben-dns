@@ -462,7 +462,7 @@ pub fn install_with_intent(owner: &str, repair: bool, enabled: Option<bool>) -> 
         }
         let _ = Command::new("/usr/bin/systemctl")
             .args(["stop", "korben-dns.service"])
-            .status();
+            .output();
     }
     let source = std::env::current_exe()
         .map_err(|e| e.to_string())?
@@ -597,7 +597,7 @@ pub fn install_with_intent(owner: &str, repair: bool, enabled: Option<bool>) -> 
         // counter is cleared: a repair must be able to bring it back.
         let _ = Command::new("/usr/bin/systemctl")
             .args(["reset-failed", "korben-dns.service"])
-            .status();
+            .output();
         capture(
             Command::new("/usr/bin/systemctl").args(["disable", "korben-dns.service"]),
             &p,
@@ -872,7 +872,7 @@ pub fn uninstall(owner: &str) -> Result<()> {
         let _ = fs::remove_file("/etc/polkit-1/rules.d/49-korben-dns.rules");
         let _ = Command::new("/usr/bin/systemctl")
             .arg("daemon-reload")
-            .status();
+            .output();
     }
     let _ = fs::remove_file(control);
     let _ = fs::remove_file(p.state.join("installation.json"));

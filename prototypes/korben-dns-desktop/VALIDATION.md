@@ -1,5 +1,24 @@
 # KORBEN DNS — validation
 
+## Sortie multi-OS 0.8.31 — macOS build 49, Windows x64 et Linux x86-64/ARM64
+
+Cette version aligne les numéros de version sur les trois systèmes et corrige
+le démarrage de l’interface Windows et Linux :
+
+- **Fenêtre masquée au lancement à la connexion** : un lancement automatique
+  (`--background`) reste dans la zone de notification sur Windows comme sur
+  Linux. Le réglage « Afficher la fenêtre à la connexion », désactivé par défaut,
+  est enregistré dans `window-at-login.json`. Sous Linux, la fenêtre s’ouvre
+  quand même si aucun hôte StatusNotifier (`org.kde.StatusNotifierWatcher`) ne
+  paraît sur le bus de session dans les dix secondes, cas d’un GNOME sans
+  extension. Une entrée de démarrage déjà active est réécrite au lancement pour
+  porter `--background` et le chemin courant. Couvert par le test d’interface
+  `app_lifecycle.test.mjs` et par `cargo check` Linux ARM64 et Windows x64 ;
+  non qualifié en session Windows ou GNOME réelle.
+- **Wayland** : sous GNOME/Mutter récents, le rendu DMA-BUF de WebKitGTK est
+  désactivé par défaut, la fenêtre n’est plus repositionnée et les zones de
+  saisie de la barre de titre sont rafraîchies après affichage.
+
 ## Sortie multi-OS 0.8.30 — macOS build 48, Windows x64 et Linux x86-64/ARM64
 
 Cette version aligne les numéros de version sur les trois systèmes et corrige

@@ -340,3 +340,18 @@ test('English interface renders Current DNS, auto-restore notice, WFP blocker an
  await ui.click('',{page:'general'});
  assert.doesNotMatch(ui.html,/DNS transport|Official relay|relay-form/);
 });
+
+test('the window stays hidden at login by default and the setting toggles through its own command',async context=>{
+ const ui=await desktop(context);
+ const calls=[];
+ ui.service.window_at_login=false;
+ ui.handlers.set_window_at_login=args=>{calls.push(args);ui.service.window_at_login=args.enabled;return args.enabled;};
+ ui.tick();await settle();
+ await ui.click('',{page:'general'});
+ assert.match(ui.html,/Afficher la fenêtre à la connexion/);
+ assert.match(ui.html,/id="login-window"[^>]*aria-checked="false"|aria-checked="false"[^>]*id="login-window"/);
+ await ui.click('login-window');await settle();
+ assert.deepEqual(calls,[{enabled:true}]);
+ await ui.click('login-window');await settle();
+ assert.deepEqual(calls,[{enabled:true},{enabled:false}]);
+});

@@ -1,6 +1,6 @@
 [package]
 name = "dns-personnel"
-version = "0.8.30"
+version = "0.8.31"
 edition = "2021"
 license-file = "LICENSE"
 description = "Prototype macOS de résolution DNS personnelle avec racine vérifiée"

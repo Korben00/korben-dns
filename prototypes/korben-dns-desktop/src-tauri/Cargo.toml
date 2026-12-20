@@ -1,6 +1,6 @@
 [package]
 name = "korben-dns-desktop"
-version = "0.8.30"
+version = "0.8.31"
 edition = "2021"
 license-file = "../LICENSE"
 [build-dependencies]
@@ -14,3 +14,5 @@ tauri-plugin-dialog = "=2.7.1"
 tauri-plugin-single-instance = "=2.3.7"
 tauri-plugin-autostart = "=2.5.1"
 arboard = { version = "=3.7.0", default-features = false }
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "=5.19.0"
