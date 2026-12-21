@@ -324,6 +324,12 @@ pub struct Status {
     pub resolution_mode: String,
     #[serde(default)]
     pub fallback_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_retry_after_seconds: Option<u64>,
+    #[serde(default)]
+    pub network_dns_yielded: bool,
     #[serde(default)]
     pub health: crate::health::View,
     pub running: bool,
@@ -369,6 +375,9 @@ impl Default for Status {
             resolution_mode: "direct".into(),
             startup_trace: None,
             fallback_label: None,
+            fallback_state: None,
+            fallback_retry_after_seconds: None,
+            network_dns_yielded: false,
             health: crate::health::View::default(),
             running: false,
             phase: "paused".into(),

@@ -15,41 +15,145 @@ pub fn quote(value: &str) -> Result<String> {
 #[cfg(target_os = "macos")]
 pub const CA_BUNDLE: &str = "/etc/ssl/cert.pem";
 
-/// Fails unless the configuration Unbound runs trusts the system bundle and
-/// the bundle is still a file. Without it, a forward over TLS would accept any
-/// certificate, and an intercepting network could pose as the resolver.
+/// Candidate system CA bundle paths across Linux distributions
+/// (Debian/Ubuntu/Mint/RPi OS/Arch, Fedora/RHEL, openSUSE, Alpine/generic).
+#[cfg(target_os = "linux")]
+pub const LINUX_CA_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/var/lib/ca-certificates/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+#[cfg(target_os = "windows")]
+const WINDOWS_TLS_DIRECTIVE: &str = "    tls-system-cert: yes\n";
+
+/// Fails unless the configuration Unbound runs trusts the system certificates.
+/// Without this, a forward over TLS would accept any certificate, and an
+/// intercepting network could pose as the resolver.
 pub fn verifies_tls(paths: &Paths) -> Result<()> {
+    let config = crate::read_bounded(&paths.config(), 4 << 20).unwrap_or_default();
+    let text = String::from_utf8_lossy(&config);
     #[cfg(target_os = "macos")]
     {
-        let config = crate::read_bounded(&paths.config(), 4 << 20).unwrap_or_default();
-        if !trusts(&String::from_utf8_lossy(&config), Path::new(CA_BUNDLE))? {
+        if !trusts(&text, Path::new(CA_BUNDLE))? {
             return Err(format!(
                 "Certificats système introuvables ({CA_BUNDLE}) : le secours chiffré ne pourrait pas vérifier le résolveur."
             ));
         }
+        return Ok(());
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = paths;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        if !trusts_any_linux_bundle(&text, LINUX_CA_BUNDLES)? {
+            return Err(
+                "Certificats système introuvables : le secours chiffré ne pourrait pas vérifier le résolveur."
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if !text.contains(WINDOWS_TLS_DIRECTIVE) {
+            return Err(
+                "Magasin de certificats Windows absent de la configuration : le secours chiffré ne pourrait pas vérifier le résolveur."
+                    .into(),
+            );
+        }
+        let bundled = paths.project.join("resources/ca-bundle.pem");
+        if bundled.is_file() {
+            let expected = format!(
+                "    tls-cert-bundle: {}\n",
+                quote(&bundled.to_string_lossy())?
+            );
+            if !text.contains(&expected) {
+                return Err(
+                    "Bundle de certificats publics absent de la configuration : le secours chiffré ne pourrait pas vérifier le résolveur."
+                        .into(),
+                );
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = text;
+        Err("Vérification TLS système indisponible sur cette plateforme.".into())
+    }
 }
 
 /// Whether `config` trusts `bundle`, and `bundle` is a file.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn trusts(config: &str, bundle: &Path) -> Result<bool> {
     let directive = tls_cert_bundle(bundle)?;
     Ok(!directive.is_empty() && config.contains(&directive))
 }
 
-/// The directive trusting the system bundle, or nothing when it is not a file.
+#[cfg(target_os = "linux")]
+fn trusts_any_linux_bundle(config: &str, candidates: &[&str]) -> Result<bool> {
+    for candidate in candidates {
+        if trusts(config, Path::new(candidate))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_ca_bundle_directive(candidates: &[&str]) -> Result<String> {
+    for candidate in candidates {
+        let directive = tls_cert_bundle(Path::new(candidate))?;
+        if !directive.is_empty() {
+            return Ok(directive);
+        }
+    }
+    Ok(String::new())
+}
+
+/// The directive trusting the system certificates, or nothing when no bundle
+/// file exists on Unix (a missing bundle must never stop direct recursion;
+/// `verifies_tls` then refuses encrypted mode).
 #[cfg(target_os = "macos")]
 pub(crate) fn ca_bundle_directive() -> Result<String> {
     tls_cert_bundle(Path::new(CA_BUNDLE))
 }
 
+fn ca_bundle_directive_for(paths: &Paths) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = paths;
+        return ca_bundle_directive();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = paths;
+        return linux_ca_bundle_directive(LINUX_CA_BUNDLES);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut out = String::from(WINDOWS_TLS_DIRECTIVE);
+        let bundled = paths.project.join("resources/ca-bundle.pem");
+        if bundled.is_file() {
+            out.push_str(&format!(
+                "    tls-cert-bundle: {}\n",
+                quote(&bundled.to_string_lossy())?
+            ));
+        }
+        return Ok(out);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = paths;
+        Ok(String::new())
+    }
+}
+
 /// The directive trusting `bundle`, or nothing when it is not a file: a missing
 /// bundle must never stop the engine of someone who never uses the fallback,
 /// and the encrypted mode then refuses to start (`verifies_tls`).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn tls_cert_bundle(bundle: &Path) -> Result<String> {
     if !bundle.is_file() {
         return Ok(String::new());
@@ -243,10 +347,10 @@ remote-control:
         "    num-threads: 1\n    extended-statistics: yes\n",
         1,
     );
-    // Encrypted fallback (forward_add +t) needs the bundle from startup, if present.
-    #[cfg(target_os = "macos")]
-    {
-        let bundle = ca_bundle_directive()?;
+    // Encrypted fallback (forward_add +t / forward-tls-upstream) needs the
+    // system CA store or bundle from startup, if present.
+    let bundle = ca_bundle_directive_for(paths)?;
+    if !bundle.is_empty() {
         text = text.replacen("server:\n", &format!("server:\n{bundle}"), 1);
     }
     // Syntax is re-checked so a tampered preferences file cannot inject
@@ -481,10 +585,37 @@ mod tests {
         assert!(verifies_tls(&paths).unwrap_err().contains(CA_BUNDLE));
     }
     #[test]
-    #[cfg(not(target_os = "macos"))]
-    fn other_systems_leave_the_certificate_bundle_to_unbound() {
+    #[cfg(target_os = "linux")]
+    fn linux_selects_system_ca_bundle_and_verifies_tls() {
         let _shared = crate::health::MONITOR_GENERATION_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let text = render(&bundle_paths(), 15353, None, false, "user", None).unwrap();
-        assert!(!text.contains("tls-cert-bundle"));
+        let folder = std::env::temp_dir().join(format!("dns-linux-ca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let fake_bundle = folder.join("ca-certificates.crt");
+        std::fs::write(&fake_bundle, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        let missing = folder.join("missing.crt");
+        let missing_s = missing.to_string_lossy().into_owned();
+        let fake_s = fake_bundle.to_string_lossy().into_owned();
+        let directive = linux_ca_bundle_directive(&[&missing_s, &fake_s]).unwrap();
+        assert_eq!(directive, format!("    tls-cert-bundle: {}\n", quote(&fake_s).unwrap()));
+        assert!(trusts_any_linux_bundle(&format!("server:\n{directive}"), &[&missing_s, &fake_s]).unwrap());
+        assert!(!trusts_any_linux_bundle("server:\n", &[&missing_s, &fake_s]).unwrap());
+        assert_eq!(linux_ca_bundle_directive(&[&missing_s]).unwrap(), "");
+        let paths = Paths { project: folder.clone(), state: folder.clone() };
+        assert!(verifies_tls(&paths).is_err());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_uses_system_certificate_store_for_tls() {
+        let _shared = crate::health::MONITOR_GENERATION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let paths = bundle_paths();
+        let text = render(&paths, 15353, None, false, "", None).unwrap();
+        let at = text.find(WINDOWS_TLS_DIRECTIVE).unwrap();
+        assert!(at < text.find("remote-control:").unwrap());
+        std::fs::write(paths.config(), &text).unwrap();
+        assert!(verifies_tls(&paths).is_ok());
+        std::fs::write(paths.config(), text.replace(WINDOWS_TLS_DIRECTIVE, "")).unwrap();
+        assert!(verifies_tls(&paths).is_err());
     }
 }

@@ -11,6 +11,14 @@ const messages = new Map([
  ['Enregistrement privé en double.', 'This address is already saved for this name.'],
  ['Nom de service invalide : utilise nas, photos ou @ pour l’extension elle-même.', 'Enter a service name such as nas, photos, or @ for the extension itself.'],
  ['Adresse IP de service invalide.', 'Enter a valid IPv4 or IPv6 address.'],
+ ['Indiquez le nom TLS du résolveur, par exemple dns.exemple.org.', 'Enter the resolver’s TLS hostname, such as dns.example.org.'],
+ ['Le nom affiché fait de 1 à 40 caractères.', 'The display name must be 1 to 40 characters long.'],
+ ['Indiquez de une à quatre adresses IP distinctes, sans localhost.', 'Enter 1 to 4 distinct IP addresses, without localhost.'],
+ ['Indiquez un port DoT valide (853 par défaut).', 'Enter a valid DoT port (default 853).'],
+ ['Pays du résolveur invalide.', 'Invalid resolver country code.'],
+ ['Choisissez un résolveur chiffré avant de l’utiliser en permanence.', 'Choose an encrypted resolver before enabling immediate use.'],
+ ['Certificats système introuvables : le secours chiffré ne pourrait pas vérifier le résolveur.', 'System CA certificates were not found: encrypted fallback cannot verify the resolver certificate.'],
+ ['Magasin de certificats Windows absent de la configuration : le secours chiffré ne pourrait pas vérifier le résolveur.', 'Windows certificate store missing from configuration: encrypted fallback cannot verify the resolver certificate.'],
 ]);
 export function localizeError(error, language) {
  const message = String(error);

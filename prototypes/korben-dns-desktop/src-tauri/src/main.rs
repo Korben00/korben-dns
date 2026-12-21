@@ -281,8 +281,18 @@ async fn check_filter(domain: String) -> Result<Value> {
     worker(move || service::call(&ipc::Request::CheckFilter { domain })).await
 }
 #[tauri::command]
-async fn connection_test() -> Result<Value> {
-    worker(|| Ok(runtime::connection_test())).await
+async fn connection_test(domain: Option<String>) -> Result<Value> {
+    worker(move || Ok(runtime::connection_test_domain(domain.as_deref()))).await
+}
+#[tauri::command]
+async fn repair_system_dns(app: tauri::AppHandle) -> Result<Value> {
+    worker(move || {
+        let _op = Operation::take()?;
+        let _access = SERVICE_ACCESS.lock().unwrap_or_else(|error| error.into_inner());
+        let view = service::call(&ipc::Request::RepairSystemDns)?;
+        Ok(with_app_settings(&app, view))
+    })
+    .await
 }
 #[tauri::command]
 async fn doh_test(app: tauri::AppHandle) -> Result<Value> {
@@ -617,6 +627,7 @@ fn main() {
             refresh_filters,
             check_filter,
             connection_test,
+            repair_system_dns,
             doh_test,
             enroll_doh,
             clear_activity,

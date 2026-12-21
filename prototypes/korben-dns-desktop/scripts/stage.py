@@ -26,7 +26,7 @@ def main():
  suffix='.exe' if a.windows else ''
  files=[('.runtime/unbound/sbin/'+name+suffix) for name in ['unbound','unbound-control','unbound-checkconf']]
  files+=['.runtime/ldns/bin/ldns-verify-zone'+suffix,'tools/openssl'+suffix,'helpers/network.py','helpers/network.ps1','resources/root.ds','provenance.json']
- if a.windows:files+=['tools/curl.exe']
+ if a.windows:files+=['tools/curl.exe','resources/ca-bundle.pem']
  for name in files:
   source=Path(__file__).resolve().parents[1]/name if name.startswith('helpers/') else a.source/name
   if not source.is_file() or source.is_symlink():raise RuntimeError('Missing regular runtime file: '+str(source))

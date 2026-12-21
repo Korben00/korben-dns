@@ -1,5 +1,55 @@
 # KORBEN DNS — validation
 
+## Sortie multi-OS 0.8.33 — macOS build 51 (Apple Silicon & Intel), Windows x64 et Linux x86-64/ARM64
+
+Cette version aligne Windows et Linux à parité complète avec macOS sur le
+secours chiffré DNS over TLS (DoT), la cession temporaire du DNS réseau, le
+diagnostic de domaine personnalisé et la carte de connexion système :
+
+- **Secours chiffré DNS over TLS (Windows & Linux)** : préréglages Quad9,
+  DNS4EU, Cloudflare et Google ainsi que serveur DoT personnalisé, mode
+  automatique en cas de blocage du port 53 ou mode immédiat (« Utiliser ce DNS
+  dès maintenant »), retour périodique en récursion directe et validation TLS
+  stricte (`SSL_VERIFY_PEER` avec nom d’hôte SNI).
+  - **Linux** : détection automatique du magasin de certificats système
+    (`tls-cert-bundle`, fail-closed).
+  - **Windows** : `tls-system-cert: yes` combiné au faisceau CA audité embarqué
+    (`engine/resources/ca-bundle.pem`, issu de `ca-certificates`) pour pallier
+    l’absence de racines tierces dans les installations Windows 11 fraîches
+    avant chargement CTL paresseux de Schannel, tout en conservant le refus
+    strict sur nom d’hôte invalide.
+- **Parité fonctionnelle Windows & Linux** :
+  - **Cession temporaire du DNS réseau (`network_dns_yielded`)** : lorsqu’un
+    réseau ou un portail captif bloque le port 53 sans secours DoT fonctionnel,
+    l’application rend temporairement les DNS au réseau puis reprend la main
+    automatiquement dès que le port 53 direct revient.
+  - **Test de domaine personnalisé** dans l’onglet *Activité* avec résultat JSON
+    détaillé.
+  - **Carte de connexion dans *Général*** : adresses locales `127.0.0.1` et
+    `::1` avec boutons de copie et bouton « Utiliser KORBEN DNS pour cet
+    ordinateur » (`RepairSystemDns`).
+- **Validation en conditions réelles (VM + tests automatisés)** :
+  - Tests unitaires : 50/50 tests Node, 33/33 `network_test.py`, 168/168 tests
+    Rust `korben-dns-core`, 7/7 tests Rust `config` macOS.
+  - **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** : build 51, signés
+    Developer ID, notarisés Apple et agrafés.
+  - **Debian 13 (Lima VZ)** : installation `.deb`, `.desktop`
+    `Categories=Network;`, mode direct (`recursive_local_root`), bascule DoT
+    forcée (DNS4EU) et secours automatique au démarrage sous blocage port 53
+    simulé par `nftables` DNAT, validation DNSSEC locale (`SERVFAIL` sur
+    `sigfail.verteiltesysteme.net`), retour en mode direct, arrêt/restauration
+    DNS et désinstallation propres.
+  - **Ubuntu 24.04 (Lima VZ)** : même batterie complète validée de bout en bout.
+  - **Arch Linux (Lima QEMU HVF, glibc 2.43 / Python 3.14)** : même batterie
+    complète validée de bout en bout.
+  - **Windows 11 24H2 (`10.0.26100`, QEMU HVF)** : installation silencieuse
+    NSIS, présence de `engine/resources/ca-bundle.pem`, `unbound-checkconf.exe`,
+    authentification TLS réelle vers DNS4EU + validation DNSSEC, rejet
+    fail-closed sur mauvais nom d’hôte TLS, service Windows `KorbenDNS` +
+    interface `korben-dns-desktop.exe` sains en mode direct puis bascule en mode
+    DoT (`list_forwards` exact, résolution froide + `system-test`), retour en
+    mode direct, désinstallation propre et restauration DNS vérifiée.
+
 ## Sortie multi-OS 0.8.32 — macOS build 50 (Apple Silicon & Intel), Windows x64 et Linux x86-64/ARM64
 
 Cette version aligne les numéros de version sur tous les systèmes, ajoute le

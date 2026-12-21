@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "korben-dns-core"
-version = "0.8.32"
+version = "0.8.33"
 dependencies = [
  "dunce",
  "libc",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "korben-dns-desktop"
-version = "0.8.32"
+version = "0.8.33"
 dependencies = [
  "arboard",
  "korben-dns-core",

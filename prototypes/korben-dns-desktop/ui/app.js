@@ -2,6 +2,7 @@ import {normalizeSuffix, normalizeHost, canonicalIP, duplicateRecord, validHost,
 import {localizeError} from './errors.js';
 import {ADGUARD_DNS,filterStrings,renderFilters,normalizeFilterDomain,validFilterDomain,normalizeFilterURL,normalizeBlockRule} from './filtering.js';
 import {relayStrings,relayDraft,relaySelection,sameRelay,replaceRelay,activeRelay} from './relay.js';
+import {fallbackStrings,presetTitle,sameUpstream,fallbackSelectionValue,customDraftFrom,validateCustomUpstream,replaceFallback,activeFallback,fallbackNotice} from './fallback.js';
 import {homeStrings,renderHome,connectionReport,powerConfirmed,testContext,canRestore} from './home.js';
 const invoke=(name,args={})=>window.__TAURI__.core.invoke(name,args);
 const dictionary={
@@ -23,12 +24,24 @@ const dictionary={
  supportFreeTitle:['Free and complete','Gratuit et complet'],
  supportFreeDetail:['Every feature is included with no restrictions or account.','Toutes les fonctionnalités sont incluses sans restriction ni compte.'],
  supportOfficialLink:['Patreon','Patreon'],
- supportSiteLink:['Website','Site web']
+ supportSiteLink:['Website','Site web'],
+ localIPv4:['Local IPv4 DNS','DNS local IPv4'],
+ localIPv6:['Local IPv6 DNS','DNS local IPv6'],
+ startupSection:['Startup','Démarrage'],
+ repairSystemDNS:['Use KORBEN DNS for this computer','Utiliser KORBEN DNS pour cet ordinateur'],
+ otherDnsWarning:['This computer is currently using another DNS server. Reapply KORBEN DNS below, or check your VPN.','Cet ordinateur utilise actuellement un autre serveur DNS. Réappliquez KORBEN DNS ci-dessous ou vérifiez votre VPN.'],
+ activityTestTitle:['Test connection','Tester la connexion'],
+ activityTestIntro:['Check the local resolver and system DNS route for any domain.','Vérifiez le moteur local et le chemin de résolution système pour le domaine de votre choix.'],
+ activityTestPlaceholder:['Domain to test (e.g. korben.info)','Domaine à tester (ex. korben.info)'],
+ activityTestButton:['Test','Tester'],
+ activityTestDetails:['Test details','Détails du test'],
+ activityTestAddresses:['Addresses','Adresses']
 };
 const PATREON_URL='https://www.patreon.com/Korben';
 const KORBEN_SITE_URL='https://korben.info';
-Object.assign(dictionary,filterStrings,relayStrings,homeStrings);
+Object.assign(dictionary,filterStrings,relayStrings,fallbackStrings,homeStrings);
 let filterDecision=null,filterTestName='',filterException='',filterBlockRule='';
+let activityTestDomain='korben.info',activityTestResult=null;
 let lang=globalThis.navigator?.language?.startsWith('fr')?'fr':'en',page='home',snapshot={},pending=null,busy=false,filter='',testResult=null,error='',pollError='';
 let polling=false,slowPoll=false,snapshotEpoch=0,lastMarkup='',lastPage='';
 const $=s=>document.querySelector(s), t=k=>dictionary[k]?.[lang==='fr'?1:0]??k;
@@ -36,6 +49,91 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const prefs=()=>snapshot.preferences??{enabled:true,share_lan:false,manage_system_dns:true,activity_until:0,zones:[]};
 const running=()=>snapshot.status?.running===true;
 let relayEditor=null,relayError='';
+let fallbackCustomOpen=false,fallbackDraft=null,fallbackError='';
+const fallbackPresets=()=>Array.isArray(snapshot.fallback_presets)?snapshot.fallback_presets:[];
+const fallbackCustomForm=()=>fallbackDraft??customDraftFrom(prefs().encrypted_fallback,fallbackPresets());
+const fallbackLabel=()=>activeFallback(snapshot.status);
+function fallbackSettings(){
+ if(prefs().relay){
+  return section(t('fallbackSection'),`<div class="content"><p class="caption">${esc(t('fallbackPausedByRelay'))}</p></div>`);
+ }
+ const presets=fallbackPresets(),saved=prefs().encrypted_fallback??null,editable=canConfigure();
+ const selected=fallbackCustomOpen?'custom':fallbackSelectionValue(saved,presets);
+ const draft=fallbackCustomForm(),customChoice=validateCustomUpstream(draft);
+ const activeName=fallbackLabel(),notice=fallbackNotice(snapshot.status,prefs(),t);
+ const inUse=running()?snapshot.status?.network_dns_yielded===true?t('fallbackInUseNetwork'):activeName?t('fallbackInUseEncrypted').replace('{name}',activeName):relayLabel()??t('fallbackInUseDirect'):null;
+ const option=(value,label)=>`<option value="${esc(value)}" ${selected===value?'selected':''}>${esc(label)}</option>`;
+ return section(t('fallbackSection'),`<div class="content fallback-panel">
+  <p class="caption">${esc(t('fallbackIntro'))}</p>
+  <label class="field">${esc(t('fallbackMode'))}<select id="fallback-mode" ${editable&&presets.length?'':'disabled'}>
+   ${option('none',t('fallbackNone'))}${presets.map(p=>option(p.tls_name,presetTitle(p,t))).join('')}${option('custom',t('fallbackCustom'))}
+  </select></label>
+ </div>
+ ${saved&&selected!=='custom'?row(t('fallbackAlways'),t('fallbackAlwaysHelp'),toggle('fallback-always',prefs().encrypted_fallback_always===true,t('fallbackAlways'),!editable)):''}
+ <div class="content fallback-details">
+  <p class="caption">${esc(saved?t('fallbackPrivacyChosen').replace('{name}',saved.label):t('fallbackPrivacyNone'))}</p>
+  ${inUse?`<p class="caption">${esc(t('fallbackInUse'))} : <strong>${esc(inUse)}</strong></p>`:''}
+  ${notice?`<p class="${notice.tone==='warning'?'notice warning':'caption'}">${esc(notice.text)}</p>`:''}
+  ${saved?.client_subnet?`<p class="notice warning">${esc(t('fallbackClientSubnet').replace('{name}',saved.label))}</p>`:''}
+  <p class="caption">${esc(t('fallbackSingleServerNote'))}</p>
+  ${selected==='custom'?`<form class="fallback-custom-form" id="fallback-custom-form" novalidate>
+   <label class="field">${esc(t('fallbackCustomLabel'))}<input id="fallback-label" value="${esc(draft.label)}" maxlength="40" autocomplete="off" spellcheck="false" ${editable?'':'disabled'}></label>
+   <label class="field">${esc(t('fallbackCustomHost'))}<input id="fallback-host" value="${esc(draft.tls_name)}" placeholder="dns.example.org" maxlength="253" autocomplete="off" spellcheck="false" ${editable?'':'disabled'}></label>
+   <label class="field">${esc(t('fallbackCustomAddresses'))}<input id="fallback-addresses" value="${esc(draft.addresses)}" placeholder="9.9.9.10, 149.112.112.10" maxlength="220" autocomplete="off" spellcheck="false" ${editable?'':'disabled'}></label>
+   <label class="field">${esc(t('fallbackCustomPort'))}<input id="fallback-port" inputmode="numeric" value="${esc(draft.port)}" placeholder="853" maxlength="5" autocomplete="off" ${editable?'':'disabled'}></label>
+   <p class="caption">${esc(t('fallbackCustomCertNote'))}</p>
+   <p class="caption" id="fallback-hint" role="status">${(draft.tls_name||draft.addresses)&&!customChoice.valid?esc(t('fallbackCustomInvalid')):''}</p>
+   <div class="inline-actions"><button class="primary" id="fallback-custom-save" type="submit" ${editable&&customChoice.valid&&!sameUpstream(customChoice.value,saved)?'':'disabled'}>${esc(t('fallbackCustomApply'))}</button>
+   ${fallbackCustomOpen?`<button id="fallback-custom-cancel" type="button" class="subtle" ${busy?'disabled':''}>${esc(t('cancel'))}</button>`:''}</div>
+  </form>`:''}
+  ${fallbackError?`<p class="error" id="fallback-error" role="alert">${esc(fallbackError)}</p>`:''}
+ </div>`);
+}
+function editFallbackField(field,value){
+ fallbackDraft={...fallbackCustomForm(),[field]:value};fallbackError='';
+ const choice=validateCustomUpstream(fallbackDraft);
+ const saveBtn=$('#fallback-custom-save');
+ if(saveBtn)saveBtn.disabled=!canConfigure()||!choice.valid||sameUpstream(choice.value,prefs().encrypted_fallback);
+ const hint=$('#fallback-hint');
+ if(hint)hint.textContent=(fallbackDraft.tls_name||fallbackDraft.addresses)&&!choice.valid?t('fallbackCustomInvalid'):'';
+ $('#fallback-error')?.remove();
+}
+async function selectFallbackMode(mode){
+ fallbackError='';
+ if(mode==='custom'){
+  fallbackCustomOpen=true;
+  fallbackDraft=customDraftFrom(prefs().encrypted_fallback,fallbackPresets());
+  render();
+  return;
+ }
+ fallbackCustomOpen=false;fallbackDraft=null;
+ const upstream=mode==='none'?null:fallbackPresets().find(p=>p.tls_name===mode)??null;
+ if(mode!=='none'&&!upstream)return;
+ const always=upstream?prefs().encrypted_fallback_always===true:false;
+ try{
+  await savePrefs(replaceFallback(prefs(),upstream,always),true);
+ }catch(e){fallbackError=localizeError(e,lang);}
+ render();
+}
+async function saveCustomFallback(){
+ const choice=validateCustomUpstream(fallbackCustomForm());
+ if(!canConfigure()||!choice.valid)return;
+ fallbackError='';
+ try{
+  await savePrefs(replaceFallback(prefs(),choice.value,prefs().encrypted_fallback_always===true),true);
+  fallbackCustomOpen=false;fallbackDraft=null;
+ }catch(e){fallbackError=localizeError(e,lang);}
+ render();
+}
+async function toggleFallbackAlways(){
+ const saved=prefs().encrypted_fallback;
+ if(!canConfigure()||!saved)return;
+ fallbackError='';
+ try{
+  await savePrefs(replaceFallback(prefs(),saved,prefs().encrypted_fallback_always!==true),true);
+ }catch(e){fallbackError=localizeError(e,lang);}
+ render();
+}
 const relayForm=()=>relayEditor??relayDraft(prefs().relay);
 const relaySupported=()=>typeof snapshot.relay_official_available==='boolean';
 const verifiedPreferences=()=>!slowPoll&&!pollError&&snapshot.installed===true&&snapshot.owner_matches!==false&&typeof snapshot.preferences?.enabled==='boolean'&&!['unavailable','starting','recovering'].includes(snapshot.status?.phase);
@@ -91,6 +189,8 @@ async function addPersonalBlock(){const n=normalizeBlockRule(filterBlockRule),dr
 document.addEventListener('submit',e=>{
  if(e.target.id==='filter-block-form'){e.preventDefault();addPersonalBlock();}
  if(e.target.id==='relay-form'){e.preventDefault();saveRelay();}
+ if(e.target.id==='fallback-custom-form'){e.preventDefault();saveCustomFallback();}
+ if(e.target.id==='activity-test-form'){e.preventDefault();runActivityTest();}
 });
 function addFilterList(){
  if(!snapshot.installed){toast(t('enableFirst'));return;}
@@ -113,9 +213,25 @@ const toggle=(id,checked,label,disabled=false)=>`<button id="${id}" class="switc
 const row=(title,description,control)=>`<div class="row"><div class="details"><strong>${esc(title)}</strong>${description?`<p>${esc(description)}</p>`:''}</div>${control}</div>`;
 const section=(title,body)=>`<section class="section"><h3>${esc(title)}</h3><div class="card">${body}</div></section>`;
 function home(){return renderHome({snapshot,pending,busy,editable:canConfigure(),slowPoll,pollError,error,testResult,lang,t,esc,toggle});}
-function general(){return section(t('connectionSection'),row(t('boot'),t('bootHelp'),toggle('boot',!!snapshot.autostart,t('boot'),typeof snapshot.autostart!=='boolean'||!!pending))+row(t('loginWindow'),t('loginWindowHelp'),toggle('login-window',snapshot.window_at_login===true,t('loginWindow'),typeof snapshot.window_at_login!=='boolean'||!!pending))+row(t('startupDNS'),t('startupDNSHelp'),toggle('startup-dns',snapshot.startup_dns!==false,t('startupDNS'),typeof snapshot.startup_dns!=='boolean'||!!pending)))+relaySettings()+section(t('share'),row(t('share'),t('lanHelp'),toggle('share',prefs().share_lan,t('share'),!canConfigure()))+(prefs().share_lan&&running()&&canConfigure()?`<div class="content"><span class="caption">${esc(t('lanSetup'))}</span><code>${esc((snapshot.lan??[]).map(v=>v.address).join(' · ')||t('noLan'))}</code></div>`:''))+`<div class="notice"><strong>${esc(t('privacy'))}</strong><p>${esc(t(prefs().relay||relayLabel()?'relayHelp':'privacyHelp'))}</p></div>${snapshot.platform==='linux'?`<p class="caption">${esc(t('linuxTray'))}</p>`:''}`;}
+function general(){
+ const routeNeedsRepair=running()&&canConfigure()&&prefs().manage_system_dns!==false&&snapshot.status?.network_dns_yielded!==true&&snapshot.network?.route?.local_default===false;
+ const copyRow=(label,address)=>`<div class="row"><div class="details"><strong>${esc(label)}</strong><code>${esc(address)}</code></div><button class="subtle" data-copy="${esc(address)}">${esc(t('copy'))}</button></div>`;
+ return section(t('connectionSection'),copyRow(t('localIPv4'),'127.0.0.1')+copyRow(t('localIPv6'),'::1')+(routeNeedsRepair?`<div class="content"><p class="notice warning">${esc(t('otherDnsWarning'))}</p><div><button id="repair-system-dns" class="primary" ${busy?'disabled':''}>${esc(t('repairSystemDNS'))}</button></div></div>`:''))+
+  relaySettings()+fallbackSettings()+
+  section(t('startupSection'),row(t('boot'),t('bootHelp'),toggle('boot',!!snapshot.autostart,t('boot'),typeof snapshot.autostart!=='boolean'||!!pending))+row(t('loginWindow'),t('loginWindowHelp'),toggle('login-window',snapshot.window_at_login===true,t('loginWindow'),typeof snapshot.window_at_login!=='boolean'||!!pending))+row(t('startupDNS'),t('startupDNSHelp'),toggle('startup-dns',snapshot.startup_dns!==false,t('startupDNS'),typeof snapshot.startup_dns!=='boolean'||!!pending)))+
+  section(t('share'),row(t('share'),t('lanHelp'),toggle('share',prefs().share_lan,t('share'),!canConfigure()))+(prefs().share_lan&&running()&&canConfigure()?`<div class="content"><span class="caption">${esc(t('lanSetup'))}</span><code>${esc((snapshot.lan??[]).map(v=>v.address).join(' · ')||t('noLan'))}</code></div>`:''))+
+  `<div class="notice"><strong>${esc(t('privacy'))}</strong><p>${esc(prefs().relay||relayLabel()?t('relayHelp'):fallbackLabel()?t('fallbackActiveHint').replace('{name}',fallbackLabel()):t('privacyHelp'))}</p></div>${snapshot.platform==='linux'?`<p class="caption">${esc(t('linuxTray'))}</p>`:''}`;
+}
 function domains(){return `<div class="toolbar"><span>${(prefs().zones??[]).length} ${esc(t('extension').toLowerCase())}(s)</span>${button('new-zone',t('newZone'),'primary')}</div><div class="card">${prefs().zones?.length?prefs().zones.map((z,i)=>`<details class="zone" data-suffix="${esc(z.suffix)}" open><summary>.${esc(z.suffix)} <span class="pill">${z.records.length}</span></summary>${z.records.map((r,j)=>`<div class="record"><span>${esc(r.host==='@'?z.suffix:r.host+'.'+z.suffix)}</span><code>${esc(r.ip)}</code><button data-remove-record="${i}:${j}" class="subtle" aria-label="${esc(t('remove'))}">×</button></div>`).join('')}<div class="actions"><button data-add-record="${i}">${esc(t('newRecord'))}</button><button data-remove-zone="${i}" class="danger">${esc(t('remove'))}</button></div></details>`).join(''):`<div class="empty"><strong>${esc(t('noneZones'))}</strong><p>${esc(t('noneZonesHint'))}</p>${button('new-zone-empty',t('newZone'),'primary')}</div>`}</div><p class="caption">${esc(t('privateNote'))}</p>`;}
-function activity(){const rows=(snapshot.activity??[]).filter(v=>v.domain.toLowerCase().includes(filter.toLowerCase())).reverse();return section(t('recording'),row(t('recording'),t('recordingHint'),toggle('recording',prefs().activity_until>Date.now()/1000,t('recording'),!snapshot.installed)))+`<div class="toolbar"><input id="filter" type="search" placeholder="${esc(t('filter'))}" aria-label="${esc(t('filter'))}" value="${esc(filter)}">${button('clear',t('clear'),'subtle')}</div><div class="card scroll">${rows.length?`<table class="activity-table"><thead><tr><th>${esc(t('time'))}</th><th>${esc(t('domain'))}</th><th>${esc(t('answer'))}</th><th>${esc(t('elapsed'))}</th></tr></thead><tbody>${rows.map(v=>`<tr><td>${esc(new Date(v.at*1000).toLocaleTimeString(lang,{hour:'2-digit',minute:'2-digit',second:'2-digit'}))}</td><td class="domain">${esc(v.domain)}<br><small class="muted">${esc(v.kind)} · ${esc(t(v.source==='recursive'?'recursive':'cache'))}</small></td><td>${v.blocked_by?`<button data-filter-allow="${esc(v.domain)}" title="${esc(t('blockedBy')+' '+v.blocked_by)}">${esc(t('unblock'))}</button>`:esc(v.result)}</td><td>${Number.isFinite(v.duration_ms)?esc(v.duration_ms.toFixed(v.duration_ms<1?2:0))+' ms':'—'}</td></tr>`).join('')}</tbody></table>`:`<div class="empty"><strong>${esc(t('activityEmpty'))}</strong><p>${esc(t('activityEmptyHint'))}</p></div>`}</div>`;}
+function activity(){
+ const rows=(snapshot.activity??[]).filter(v=>v.domain.toLowerCase().includes(filter.toLowerCase())).reverse();
+ const canTest=powerConfirmed(snapshot,true)&&!busy&&!pending&&!slowPoll&&!pollError&&!activityTestResult?.pending&&validFilterDomain(activityTestDomain);
+ const testCard=section(t('activityTestTitle'),`<div class="content"><p class="caption">${esc(t('activityTestIntro'))}</p>
+  <form class="inline-form" id="activity-test-form"><input id="activity-test-domain" type="text" value="${esc(activityTestDomain)}" placeholder="${esc(t('activityTestPlaceholder'))}" maxlength="253" autocomplete="off" spellcheck="false" ${busy?'disabled':''}><button id="activity-test-run" class="primary" type="submit" ${canTest?'':'disabled'}>${esc(t('activityTestButton'))}</button></form>
+  ${activityTestResult?`<p class="result ${activityTestResult.ok===false?'bad':activityTestResult.ok?'good':''}" role="status">${esc(activityTestResult.text)}</p>${activityTestResult.addresses?.length?`<p class="caption">${esc(t('activityTestAddresses'))} : <code>${esc(activityTestResult.addresses.join(', '))}</code></p>`:''}${activityTestResult.raw?`<details><summary class="caption">${esc(t('activityTestDetails'))}</summary><pre class="caption">${esc(activityTestResult.raw)}</pre></details>`:''}`:''}
+ </div>`);
+ return testCard+section(t('recording'),row(t('recording'),t('recordingHint'),toggle('recording',prefs().activity_until>Date.now()/1000,t('recording'),!snapshot.installed)))+`<div class="toolbar"><input id="filter" type="search" placeholder="${esc(t('filter'))}" aria-label="${esc(t('filter'))}" value="${esc(filter)}">${button('clear',t('clear'),'subtle')}</div><div class="card scroll">${rows.length?`<table class="activity-table"><thead><tr><th>${esc(t('time'))}</th><th>${esc(t('domain'))}</th><th>${esc(t('answer'))}</th><th>${esc(t('elapsed'))}</th></tr></thead><tbody>${rows.map(v=>`<tr><td>${esc(new Date(v.at*1000).toLocaleTimeString(lang,{hour:'2-digit',minute:'2-digit',second:'2-digit'}))}</td><td class="domain">${esc(v.domain)}<br><small class="muted">${esc(v.kind)} · ${esc(t(v.source==='recursive'?'recursive':'cache'))}</small></td><td>${v.blocked_by?`<button data-filter-allow="${esc(v.domain)}" title="${esc(t('blockedBy')+' '+v.blocked_by)}">${esc(t('unblock'))}</button>`:esc(v.result)}</td><td>${Number.isFinite(v.duration_ms)?esc(v.duration_ms.toFixed(v.duration_ms<1?2:0))+' ms':'—'}</td></tr>`).join('')}</tbody></table>`:`<div class="empty"><strong>${esc(t('activityEmpty'))}</strong><p>${esc(t('activityEmptyHint'))}</p></div>`}</div>`;
+}
 let lastExportDenied=false;
 function help(){
  const {status,installed}=snapshot;
@@ -280,6 +396,27 @@ async function runTest(){
  }finally{clearTimeout(timeout);}
  render();
 }
+async function runActivityTest(){
+ const target=normalizeFilterDomain(activityTestDomain);
+ if(!validFilterDomain(target)||!powerConfirmed(snapshot,true)||busy||pending||slowPoll||pollError||activityTestResult?.pending)return;
+ const request={pending:true,text:`${target} · ${t('checkingConnection')}`};
+ activityTestResult=request;render();
+ const timeout=setTimeout(()=>{
+  if(activityTestResult!==request)return;
+  activityTestResult={ok:false,text:t('testTimeout')};render();
+ },12000);
+ try{
+  const reply=await invoke('connection_test',{domain:target});
+  if(activityTestResult!==request)return;
+  const time=new Date().toLocaleTimeString(lang,{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  const report=connectionReport(reply,t,lang);
+  activityTestResult={...report,text:`${time} · ${report.text}`,addresses:reply?.local?.addresses??[],raw:JSON.stringify(reply,null,2)};
+ }catch(reason){
+  if(activityTestResult!==request)return;
+  activityTestResult={text:localizeError(reason,lang)||t('failed'),ok:false};
+ }finally{clearTimeout(timeout);}
+ render();
+}
 function navigate(next){page=next;error='';render();invoke('resize',{settings:next!=='home'}).catch(()=>{});}
 function exitChoice(quitAfter){
  const dialog=$('#dialog');
@@ -320,10 +457,22 @@ function modal(title,body,confirm,submit,validate=()=>true){const d=$('#dialog')
 function newZone(){if(!snapshot.installed){toast(t('enableFirst'));return;}modal(t('newZone'),`<label class="field">${esc(t('extension'))}<input id="zone-input" autocapitalize="none" autocomplete="off" spellcheck="false" maxlength="65"></label><p class="caption">${esc(t('zoneHint'))}</p>`,t('add'),async()=>{const v=structuredClone(prefs());v.zones.push({suffix:normalizeSuffix($('#zone-input').value),records:[]});await savePrefs(v,true);},()=>{const suffix=normalizeSuffix($('#zone-input').value),duplicate=prefs().zones.some(z=>z.suffix===suffix),valid=validSuffix(suffix);$('#form-hint').textContent=duplicate?t('duplicateZone'):suffix&&!valid?t('invalidZone'):'';return valid&&!duplicate;});}
 function addRecord(index){const zone=prefs().zones[index];modal(t('newRecord'),`<p class="caption">.${esc(zone.suffix)}</p><label class="field">${esc(t('host'))}<input id="host-input" autocapitalize="none" autocomplete="off" spellcheck="false" maxlength="180"></label><label class="field">${esc(t('ip'))}<input id="ip-input" autocapitalize="none" autocomplete="off" spellcheck="false" maxlength="64"></label><p class="caption">${esc(t('hostHint'))}</p>`,t('add'),async()=>{const v=structuredClone(prefs());const current=v.zones.find(item=>item.suffix===zone.suffix);if(!current)throw Error(t('freshSettings'));current.records.push({host:normalizeHost($('#host-input').value),ip:canonicalIP($('#ip-input').value)});await savePrefs(v,true);},()=>{const host=normalizeHost($('#host-input').value),ip=canonicalIP($('#ip-input').value),duplicate=duplicateRecord(prefs().zones.find(z=>z.suffix===zone.suffix)??zone,host,ip);$('#form-hint').textContent=duplicate?t('duplicate'):host&&!validHost(host)?t('invalidHost'):$('#ip-input').value&&!ip?t('invalidIP'):'';return validHost(host)&&!!ip&&!duplicate;});}
 function confirm(title,callback){modal(title,'',t('remove'),callback);}
-document.addEventListener('change',e=>{if(e.target.id==='relay-mode')editRelayField('mode',e.target.value,true);});
+document.addEventListener('change',e=>{
+ if(e.target.id==='relay-mode')editRelayField('mode',e.target.value,true);
+ if(e.target.id==='fallback-mode')selectFallbackMode(e.target.value);
+});
 document.addEventListener('input',e=>{
  if(e.target.id==='relay-url')editRelayField('url',e.target.value);
  if(e.target.id==='relay-ip')editRelayField('bootstrap_ip',e.target.value);
+ if(e.target.id==='fallback-label')editFallbackField('label',e.target.value);
+ if(e.target.id==='fallback-host')editFallbackField('tls_name',e.target.value);
+ if(e.target.id==='fallback-addresses')editFallbackField('addresses',e.target.value);
+ if(e.target.id==='fallback-port')editFallbackField('port',e.target.value);
+ if(e.target.id==='activity-test-domain'){
+  activityTestDomain=e.target.value;
+  const btn=$('#activity-test-run');
+  if(btn)btn.disabled=!powerConfirmed(snapshot,true)||busy||pending||slowPoll||pollError||!!activityTestResult?.pending||!validFilterDomain(activityTestDomain);
+ }
 });
 document.addEventListener('input',e=>{if(e.target.id==='filter'){filter=e.target.value;render();}if(e.target.id==='filter-block-rule'){filterBlockRule=e.target.value;updateBlockForm();}if(e.target.id==='filter-exception'){filterException=e.target.value;$('#filter-allow').disabled=!canConfigure()||!validFilterDomain(filterException)||filterSettings().allow.includes(normalizeFilterDomain(filterException));}if(e.target.id==='filter-check-name'){filterTestName=e.target.value;filterDecision=null;document.getElementById('filter-decision')?.remove();$('#filter-check').disabled=!canConfigure()||!validFilterDomain(filterTestName);}});
 document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b||b.disabled)return;if(b.dataset.page){navigate(b.dataset.page);return;}
@@ -340,6 +489,9 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
  if(b.dataset.removeRecord!==undefined){const [i,j]=b.dataset.removeRecord.split(':').map(Number);const v=structuredClone(prefs());v.zones[i].records.splice(j,1);await savePrefs(v);return;}
  switch(b.id){
  case'relay-cancel':relayEditor=null;relayError='';render();break;
+ case'fallback-always':await toggleFallbackAlways();break;
+ case'fallback-custom-cancel':fallbackCustomOpen=false;fallbackDraft=null;fallbackError='';render();break;
+ case'repair-system-dns':await action('repair_system_dns');break;
  case'filter-enable':await editFilters(f=>f.enabled=!f.enabled);break;
  case'filter-add':addFilterList();break;
  case'filter-adguard':if(!snapshot.installed){toast(t('enableFirst'));break;}if(snapshot.installed&&filterSettings().sources.length<8&&!filterSettings().sources.some(s=>s.url===ADGUARD_DNS)){await editFilters(f=>{f.sources.push({name:'AdGuard DNS',url:ADGUARD_DNS,enabled:true});f.enabled=true;});}break;

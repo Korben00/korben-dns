@@ -37,6 +37,7 @@ pub enum Request {
     RefreshRoot,
     RefreshFilters,
     Reconnect,
+    RepairSystemDns,
     CheckFilter {
         domain: String,
     },

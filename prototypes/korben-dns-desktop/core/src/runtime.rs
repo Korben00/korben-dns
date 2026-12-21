@@ -289,7 +289,25 @@ pub fn system_test() -> bool {
         })
 }
 pub fn connection_test() -> Value {
-    check_paths(|| probe(53, "korben.info", "A"), system_test, Duration::from_secs(8))
+    connection_test_domain(None)
+}
+pub fn connection_test_domain(domain: Option<&str>) -> Value {
+    let raw = domain.unwrap_or("korben.info").trim().trim_end_matches('.');
+    let name = if raw.is_empty() {
+        "korben.info".to_owned()
+    } else {
+        raw.to_ascii_lowercase()
+    };
+    let mut result = check_paths(
+        || {
+            query(&name, "A")?;
+            probe(53, &name, "A")
+        },
+        system_test,
+        Duration::from_secs(8),
+    );
+    result["domain"] = json!(name);
+    result
 }
 
 fn check_paths(
@@ -469,7 +487,200 @@ fn ipv6_upstream() -> bool {
             matches!(address.ip(), std::net::IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000)
         })
 }
-fn apply_config(paths: &Paths, port: u16, doh: u16, root: Option<&std::path::Path>, lan: &[preferences::Lan]) -> Result<()> {
+fn forwards_match(listing: &str, expected: Option<&crate::encrypted_fallback::Upstream>) -> bool {
+    use std::collections::BTreeSet;
+    let lines: Vec<_> = listing.lines().filter(|line| !line.trim().is_empty()).collect();
+    let Some(upstream) = expected else {
+        return lines.is_empty();
+    };
+    let [line] = lines[..] else {
+        return false;
+    };
+    let fields: Vec<_> = line.split_whitespace().collect();
+    if fields.len() < 4 || fields[..3] != [".", "IN", "forward"] {
+        return false;
+    }
+    let listed: Option<BTreeSet<std::net::IpAddr>> = fields[3..]
+        .iter()
+        .map(|field| field.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()))
+        .collect();
+    let wanted: BTreeSet<_> = upstream.addresses.iter().map(|ip| ip.to_canonical()).collect();
+    listed == Some(wanted)
+}
+
+fn target_forward_on_configure(
+    previous: &preferences::Preferences,
+    next: &preferences::Preferences,
+    active_forward: Option<&crate::encrypted_fallback::Upstream>,
+) -> Option<crate::encrypted_fallback::Upstream> {
+    if next.relay.is_some() {
+        return None;
+    }
+    let chosen = next.encrypted_fallback.as_ref()?;
+    if next.encrypted_fallback_always {
+        return Some(chosen.clone());
+    }
+    if previous.encrypted_fallback_always {
+        return None;
+    }
+    active_forward.map(|_| chosen.clone())
+}
+
+const DIRECT_REPROBE_INTERVAL: Duration = Duration::from_secs(600);
+const YIELD_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
+
+struct FallbackRuntime {
+    next_direct_probe: Option<Instant>,
+    direct_probe_rx: Option<std::sync::mpsc::Receiver<bool>>,
+    transition_failed: bool,
+    retry_after: Option<Instant>,
+    retry_failures: u32,
+}
+
+impl Default for FallbackRuntime {
+    fn default() -> Self {
+        Self {
+            next_direct_probe: None,
+            direct_probe_rx: None,
+            transition_failed: false,
+            retry_after: None,
+            retry_failures: 0,
+        }
+    }
+}
+
+impl FallbackRuntime {
+    fn reset(&mut self) {
+        self.next_direct_probe = None;
+        self.direct_probe_rx = None;
+        self.transition_failed = false;
+        self.retry_after = None;
+        self.retry_failures = 0;
+    }
+
+    fn engaged(&mut self) {
+        self.transition_failed = false;
+        self.retry_after = None;
+        self.retry_failures = 0;
+        self.direct_probe_rx = None;
+        self.next_direct_probe = Some(Instant::now() + DIRECT_REPROBE_INTERVAL);
+    }
+
+    fn yielded(&mut self) {
+        self.direct_probe_rx = None;
+        self.next_direct_probe = Some(Instant::now() + YIELD_REPROBE_INTERVAL);
+    }
+
+    fn route_changed(&mut self) {
+        self.transition_failed = false;
+        self.retry_after = None;
+        self.retry_failures = 0;
+        self.direct_probe_rx = None;
+        if self.next_direct_probe.is_some() {
+            self.next_direct_probe = Some(Instant::now());
+        }
+    }
+
+    fn failed(&mut self) {
+        self.transition_failed = true;
+        self.retry_failures = self.retry_failures.saturating_add(1);
+        let secs = (30u64 << self.retry_failures.saturating_sub(1).min(4)).min(300);
+        self.retry_after = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    fn can_attempt(&self, now_instant: Instant) -> bool {
+        self.retry_after.is_none_or(|at| now_instant >= at)
+    }
+
+    fn remaining_retry_seconds(&self, now_instant: Instant) -> Option<u64> {
+        self.retry_after
+            .and_then(|at| at.checked_duration_since(now_instant))
+            .map(|d| d.as_secs().max(1))
+    }
+
+    fn poll_direct_reprobe(&mut self, interval: Duration) -> bool {
+        if let Some(rx) = &self.direct_probe_rx {
+            match rx.try_recv() {
+                Ok(reachable) => {
+                    self.direct_probe_rx = None;
+                    if reachable {
+                        self.next_direct_probe = None;
+                        return true;
+                    }
+                    self.next_direct_probe = Some(Instant::now() + interval);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.direct_probe_rx = None;
+                    self.next_direct_probe = Some(Instant::now() + interval);
+                }
+            }
+            return false;
+        }
+        if self.next_direct_probe.is_some_and(|at| Instant::now() >= at) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.direct_probe_rx = Some(rx);
+            let _ = std::thread::Builder::new()
+                .name("dns-direct-reprobe".into())
+                .spawn(move || {
+                    let report = crate::network_diagnostics::capture_authorities();
+                    let answered = report.probes.iter().any(|p| p.response_received);
+                    let blocked = classify_authority_startup_block(&report, false).is_some();
+                    let _ = tx.send(answered && !blocked);
+                });
+        }
+        false
+    }
+}
+
+fn compute_fallback_state(
+    prefs: &preferences::Preferences,
+    active_forward: Option<&crate::encrypted_fallback::Upstream>,
+    health_state: &str,
+    offline: bool,
+    fallback_rt: &FallbackRuntime,
+) -> (Option<String>, Option<u64>) {
+    if prefs.relay.is_some() {
+        return (None, None);
+    }
+    let Some(chosen) = prefs.encrypted_fallback.as_ref() else {
+        return (None, None);
+    };
+    let now_instant = Instant::now();
+    let retry_secs = fallback_rt.remaining_retry_seconds(now_instant);
+    if offline || health_state == "offline" {
+        return (Some("offline".into()), None);
+    }
+    if fallback_rt.transition_failed {
+        if let Some(secs) = retry_secs {
+            return (Some("retry_wait".into()), Some(secs));
+        }
+        return (Some("transition_failed".into()), None);
+    }
+    if active_forward == Some(chosen) {
+        if prefs.encrypted_fallback_always && !matches!(health_state, "healthy" | "partial") {
+            return (Some("forced_checking".into()), None);
+        }
+        return (Some("active".into()), None);
+    }
+    if prefs.encrypted_fallback_always {
+        return (Some("requested".into()), None);
+    }
+    if matches!(health_state, "healthy" | "partial") {
+        (Some("standby".into()), None)
+    } else {
+        (Some("waiting_direct_probe".into()), None)
+    }
+}
+
+fn apply_config(
+    paths: &Paths,
+    port: u16,
+    doh: u16,
+    root: Option<&std::path::Path>,
+    lan: &[preferences::Lan],
+    forward: Option<&crate::encrypted_fallback::Upstream>,
+) -> Result<()> {
     crate::health::configuration_changing();
     let mut text = config::render_with_lan(paths, port, root, false, &os::resolver_user()?, Some(doh), || lan.to_vec())?;
     if cfg!(windows) {
@@ -499,7 +710,20 @@ fn apply_config(paths: &Paths, port: u16, doh: u16, root: Option<&std::path::Pat
             .replace("do-ip6: yes", "do-ip6: no")
             + "\n";
     }
+    if let Some(upstream) = forward {
+        let validated = upstream.clone().validate()?;
+        text = text.replacen(
+            "# Generated; no forward-zone and no third-party recursive resolver.",
+            "# Generated; opt-in encrypted fallback forward-zone.",
+            1,
+        );
+        text.push_str("\n# Opt-in encrypted fallback.\n");
+        text.push_str(&validated.config_block());
+    }
     atomic_write(&paths.config(), text.as_bytes())?;
+    if forward.is_some() {
+        config::verifies_tls(paths)?;
+    }
     os::publish_for_resolver(paths)?;
     // See filtering::check_config: the checker reads header-only zone copies.
     let checked = paths.state.join("unbound-check.conf");
@@ -550,12 +774,20 @@ struct Engine {
     logging_enabled: bool,
     ipv6_upstream: bool,
     lan: Option<Vec<preferences::Lan>>,
+    active_forward: Option<crate::encrypted_fallback::Upstream>,
 }
 impl Engine {
-    fn launch(paths: &Paths, port: u16, doh: u16, root: Option<&std::path::Path>, lan: Option<Vec<preferences::Lan>>) -> Result<Self> {
+    fn launch(
+        paths: &Paths,
+        port: u16,
+        doh: u16,
+        root: Option<&std::path::Path>,
+        lan: Option<Vec<preferences::Lan>>,
+        forward: Option<crate::encrypted_fallback::Upstream>,
+    ) -> Result<Self> {
         os::ensure_dns_port_available(paths, port)?;
         let ipv6_upstream = ipv6_upstream();
-        apply_config(paths, port, doh, root, lan.as_deref().unwrap_or_default())?;
+        apply_config(paths, port, doh, root, lan.as_deref().unwrap_or_default(), forward.as_ref())?;
         let preferences = preferences::load(paths)?;
         let bridge = preferences.relay.as_ref().map(|p| crate::relay::Bridge::launch(paths, p)).transpose()?;
         let mut child = os::spawn_engine(paths, bridge.as_ref())?;
@@ -624,6 +856,7 @@ impl Engine {
             logging,
             ipv6_upstream,
             lan: if preferences.share_lan { Some(lan.unwrap_or_default()) } else { lan },
+            active_forward: forward,
         })
     }
     fn exited(&mut self) -> Result<bool> {
@@ -656,7 +889,7 @@ impl Engine {
             if self.trace.control(Step::ControlStatus, control(paths, &["status"])).is_some() {
                 beat()?;
                 let Some(forwards) = self.trace.control(Step::ListForwards, control(paths, &["list_forwards"])) else { continue };
-                if !forwards.trim().is_empty() {
+                if !forwards_match(&forwards, self.active_forward.as_ref()) {
                     self.trace.step = Some(Step::UnexpectedForwarder);
                     return Err("Unexpected DNS forwarder configured".into());
                 }
@@ -667,6 +900,17 @@ impl Engine {
                         self.trace.step = Some(if serial.is_none() { Step::UnexpectedZone }
                             else if root_configuration_matches(&text, None) { Step::ZoneMissing }
                             else { Step::ZoneSerialMismatch });
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                    continue;
+                }
+                if self.active_forward.is_some() {
+                    // When forwarding over TLS, local readiness confirms the
+                    // engine answers locally and holds the expected forwarder;
+                    // live upstream health is measured by the health monitor.
+                    beat()?;
+                    if local_canary(port, false, &mut None) == Observation::ExpectedAnswer {
+                        return Ok(());
                     }
                     std::thread::sleep(Duration::from_millis(150));
                     continue;
@@ -726,7 +970,14 @@ impl Engine {
         status: &mut Status,
     ) -> Result<()> {
         beat(paths, status);
-        apply_config(paths, port, doh, root.map(|value| value.zone.as_path()), self.lan.as_deref().unwrap_or_default())?;
+        apply_config(
+            paths,
+            port,
+            doh,
+            root.map(|value| value.zone.as_path()),
+            self.lan.as_deref().unwrap_or_default(),
+            self.active_forward.as_ref(),
+        )?;
         control_retry(paths, &["fast_reload"], status)?;
         control_retry(paths, &["flush_zone", "."], status)?;
         let persistent = status.persistent;
@@ -734,6 +985,54 @@ impl Engine {
             beat(paths, status);
             Ok(())
         })
+    }
+    fn apply_encrypted_fallback(
+        &mut self,
+        paths: &Paths,
+        port: u16,
+        doh: u16,
+        root: Option<&std::path::Path>,
+        upstream: &crate::encrypted_fallback::Upstream,
+        status: &mut Status,
+    ) -> Result<()> {
+        let validated = upstream.clone().validate()?;
+        beat(paths, status);
+        apply_config(
+            paths,
+            port,
+            doh,
+            root,
+            self.lan.as_deref().unwrap_or_default(),
+            Some(&validated),
+        )?;
+        let args = validated.forward_add();
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        control_retry(paths, &arg_refs, status)?;
+        control_retry(paths, &["flush_zone", "."], status)?;
+        self.active_forward = Some(validated);
+        Ok(())
+    }
+    fn clear_encrypted_fallback(
+        &mut self,
+        paths: &Paths,
+        port: u16,
+        doh: u16,
+        root: Option<&std::path::Path>,
+        status: &mut Status,
+    ) -> Result<()> {
+        beat(paths, status);
+        control_retry(paths, &["forward_remove", "."], status)?;
+        control_retry(paths, &["flush_zone", "."], status)?;
+        self.active_forward = None;
+        apply_config(
+            paths,
+            port,
+            doh,
+            root,
+            self.lan.as_deref().unwrap_or_default(),
+            None,
+        )?;
+        Ok(())
     }
     fn stop(mut self, paths: &Paths) {
         let _ = self.guard.kill();
@@ -904,7 +1203,14 @@ fn start_engine(
         status.conflict_dns = Some(loopback_ip.to_string());
         status.conflict_program = os::dns_program_on_address(loopback_ip, port);
     }
-    if persistent && intent.relay.is_none() {
+    let mut initial_forward: Option<crate::encrypted_fallback::Upstream> = if intent.relay.is_none()
+        && intent.encrypted_fallback_always
+    {
+        intent.encrypted_fallback.clone()
+    } else {
+        None
+    };
+    if persistent && intent.relay.is_none() && initial_forward.is_none() {
         beat(paths, status);
         let report = crate::network_diagnostics::capture_authorities();
         if !startup_intent(paths, persistent)? {
@@ -923,8 +1229,17 @@ fn start_engine(
             {
                 reason = "Local DNS access on port 53 is blocked";
             }
-            status.startup_trace = Some(trace);
-            return Err(reason.into());
+            if reason.starts_with("Direct DNS access on port 53 is ")
+                && status.conflict_program.is_none()
+                && intent.encrypted_fallback.is_some()
+            {
+                // The network blocks direct port 53 and the user configured an
+                // opt-in DoT fallback: start directly into encrypted fallback.
+                initial_forward = intent.encrypted_fallback.clone();
+            } else {
+                status.startup_trace = Some(trace);
+                return Err(reason.into());
+            }
         }
     }
     #[cfg(windows)]
@@ -944,7 +1259,7 @@ fn start_engine(
         status.system_dns_changed = false;
         status.system_dns_changed = activation_confirmed(&os::network(paths, "activate")?);
     }
-    let mut child = match Engine::launch(paths, port, doh, root.map(|r| r.zone.as_path()), lan) {
+    let mut child = match Engine::launch(paths, port, doh, root.map(|r| r.zone.as_path()), lan, initial_forward) {
         Ok(child) => child,
         Err(error) => {
             if status.conflict_program.is_none() {
@@ -1014,8 +1329,30 @@ fn start_engine(
     }
     status.conflict_program = None;
     status.conflict_dns = None;
-    status.resolution_mode = if current_prefs.relay.is_some() { "relay" } else { "direct" }.into();
-    status.fallback_label = current_prefs.relay.as_ref().map(|r| r.label().into());
+    status.network_dns_yielded = false;
+    if let Some(ref relay) = current_prefs.relay {
+        status.resolution_mode = "relay".into();
+        status.fallback_label = Some(relay.label().into());
+        status.fallback_state = None;
+        status.fallback_retry_after_seconds = None;
+    } else if let Some(ref upstream) = child.active_forward {
+        status.resolution_mode = "encrypted".into();
+        status.fallback_label = Some(upstream.label.clone());
+        status.fallback_state = Some(
+            if current_prefs.encrypted_fallback_always {
+                "forced_checking"
+            } else {
+                "active"
+            }
+            .into(),
+        );
+        status.fallback_retry_after_seconds = None;
+    } else {
+        status.resolution_mode = "direct".into();
+        status.fallback_label = None;
+        status.fallback_state = current_prefs.encrypted_fallback.as_ref().map(|_| "standby".into());
+        status.fallback_retry_after_seconds = None;
+    }
     if persistent && current_prefs.manage_system_dns && !strict_claim {
         beat(paths, status);
         status.system_dns_changed = os::network(paths, "activate")
@@ -1075,7 +1412,7 @@ fn snapshot(paths: &Paths, status: &Status, inspector: &Inspector, engine: Optio
         lan.retain(|address| listening.contains(address));
     }
     Ok(
-        json!({"installed":true,"version":env!("CARGO_PKG_VERSION"),"status":status,"preferences":prefs,"activity":activity::list(),"filtering":crate::filtering::snapshot(),"lan":lan,"network":network,"owner_matches":true,"previous_error":previous_error,"relay_official_available":crate::relay::official_available()}),
+        json!({"installed":true,"version":env!("CARGO_PKG_VERSION"),"status":status,"preferences":prefs,"activity":activity::list(),"filtering":crate::filtering::snapshot(),"lan":lan,"network":network,"owner_matches":true,"previous_error":previous_error,"relay_official_available":crate::relay::official_available(),"fallback_presets":crate::encrypted_fallback::presets()}),
     )
 }
 pub fn run(
@@ -1134,6 +1471,7 @@ pub fn run(
     let waiting_since = Instant::now();
     let mut recovery = crate::recovery::Recovery::default();
     let mut recursive_health = crate::health::Monitor::default();
+    let mut fallback_rt = FallbackRuntime::default();
     let previously_verified = root::load(paths).is_ok();
     loop {
         let time = now();
@@ -1154,6 +1492,7 @@ pub fn run(
                     .filter(|_| status.root_in_use)
                     .map(|r| r.zone.as_path()),
                 engine.as_ref().and_then(|child| child.lan.as_deref()).unwrap_or_default(),
+                engine.as_ref().and_then(|child| child.active_forward.as_ref()),
             )?;
             beat(paths, &mut status);
             crate::filtering::reload(paths, previous_policy)?;
@@ -1212,6 +1551,7 @@ pub fn run(
         let reconnecting = recovery.poll(prefs.enabled && (engine.is_some() || active.is_some() || previously_verified));
         if previous_route != recovery.route_generation() {
             recursive_health.network_changed(paths);
+            fallback_rt.route_changed();
             inspector.invalidate();
         }
         if reconnecting { inspector.invalidate(); }
@@ -1236,6 +1576,11 @@ pub fn run(
             match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector, &mut startup_ipc) {
                 Ok(child) => {
                     last_lan_check = Instant::now();
+                    if child.active_forward.is_some() && !prefs.encrypted_fallback_always {
+                        fallback_rt.engaged();
+                    } else {
+                        fallback_rt.reset();
+                    }
                     engine = Some(child);
                     status.running = true;
                     status.phase = if current.is_some() { "recursive_local_root" } else { "recursive_remote_root" }.into();
@@ -1243,6 +1588,12 @@ pub fn run(
                     next_refresh = now() + 30;
                 }
                 Err(error) => {
+                    if persistent && status.system_dns_changed && error.starts_with("Direct DNS access on port 53 is ") {
+                        let _ = stop_network_and_wfp(paths, &mut status, &mut inspector);
+                        status.network_dns_yielded = true;
+                        status.resolution_mode = "network".into();
+                        status.fallback_label = None;
+                    }
                     status.phase = "error".into();
                     status.message = error;
                     next_start = now() + 2;
@@ -1268,6 +1619,11 @@ pub fn run(
             match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector, &mut startup_ipc) {
                 Ok(child) => {
                     last_lan_check = Instant::now();
+                    if child.active_forward.is_some() && !prefs.encrypted_fallback_always {
+                        fallback_rt.engaged();
+                    } else {
+                        fallback_rt.reset();
+                    }
                     engine = Some(child);
                     start_failures = 0;
                     status.running = true;
@@ -1399,6 +1755,10 @@ pub fn run(
                                 }
                                 status.running = false;
                                 status.root_in_use = false;
+                                status.network_dns_yielded = false;
+                                status.fallback_state = None;
+                                status.fallback_retry_after_seconds = None;
+                                fallback_rt.reset();
                                 status.phase = "paused".into();
                                 status.message = "DNS paused".into();
                                 if persistent {
@@ -1432,6 +1792,29 @@ pub fn run(
                     }
                     Request::RefreshFilters => crate::filtering::request_refresh(),
                     Request::Reconnect => { if prefs.enabled && engine.is_some() { crate::recovery::request(); } }
+                    Request::RepairSystemDns => {
+                        if persistent && engine.is_some() && prefs.enabled && prefs.manage_system_dns {
+                            inspector.invalidate();
+                            beat(paths, &mut status);
+                            let receipt = os::network(paths, "activate")?;
+                            status.system_dns_changed = activation_confirmed(&receipt);
+                            if status.network_dns_yielded && status.system_dns_changed {
+                                status.network_dns_yielded = false;
+                                status.resolution_mode = if engine.as_ref().is_some_and(|c| c.active_forward.is_some()) {
+                                    "encrypted"
+                                } else if prefs.relay.is_some() {
+                                    "relay"
+                                } else {
+                                    "direct"
+                                }
+                                .into();
+                                recursive_health.engine_changed();
+                                fallback_rt.reset();
+                            }
+                            inspector.invalidate();
+                            inspector.refresh(paths);
+                        }
+                    }
                     Request::CheckFilter { domain } => {
                         if engine.is_none() {
                             let prefs = preferences::load(paths)?.validate_syntax()?;
@@ -1466,6 +1849,10 @@ pub fn run(
                         preferences::save(paths, value)?;
                         status.running = false;
                         status.root_in_use = false;
+                        status.network_dns_yielded = false;
+                        status.fallback_state = None;
+                        status.fallback_retry_after_seconds = None;
+                        fallback_rt.reset();
                         if persistent {
                             stop_network_and_wfp(paths, &mut status, &mut inspector)?;
                         } else {
@@ -1483,13 +1870,29 @@ pub fn run(
                             if previous.relay != value.relay {
                                 if let Some(child) = engine.take() { child.stop(paths); }
                                 recursive_health.engine_changed();
+                                fallback_rt.reset();
                                 status.health = recursive_health.view.clone();
                                 status.running = false;
                                 status.root_in_use = false;
                                 status.resolution_mode = "unconfirmed".into();
                                 status.fallback_label = None;
+                                status.fallback_state = None;
+                                status.fallback_retry_after_seconds = None;
                                 status.phase = "starting".into();
                                 next_start = 0;
+                            }
+                            let fallback_changed = previous.encrypted_fallback != value.encrypted_fallback
+                                || previous.encrypted_fallback_always != value.encrypted_fallback_always;
+                            if fallback_changed {
+                                fallback_rt.reset();
+                                if engine.is_none()
+                                    && status.phase == "error"
+                                    && value.enabled
+                                    && value.encrypted_fallback.is_some()
+                                {
+                                    start_failures = 0;
+                                    next_start = 0;
+                                }
                             }
                             if engine.is_some() {
                                 if previous.share_lan != value.share_lan && persistent {
@@ -1516,17 +1919,93 @@ pub fn run(
                                     status.sharing_error = None;
                                 }
                                 if previous.share_lan == value.share_lan {
+                                    let root_path = active
+                                        .as_ref()
+                                        .filter(|_| status.root_in_use)
+                                        .map(|r| r.zone.as_path());
+                                    if fallback_changed && value.relay.is_none() {
+                                        let target = target_forward_on_configure(
+                                            &previous,
+                                            &value,
+                                            engine.as_ref().and_then(|c| c.active_forward.as_ref()),
+                                        );
+                                        if let Some(child) = engine.as_mut() {
+                                            if target != child.active_forward {
+                                                if let Some(ref upstream) = target {
+                                                    child.apply_encrypted_fallback(
+                                                        paths,
+                                                        port,
+                                                        doh,
+                                                        root_path,
+                                                        upstream,
+                                                        &mut status,
+                                                    )?;
+                                                    recursive_health.engine_changed();
+                                                    recursive_health.set_forwarding(true);
+                                                    status.resolution_mode = "encrypted".into();
+                                                    status.fallback_label = Some(upstream.label.clone());
+                                                    status.fallback_state = Some(
+                                                        if value.encrypted_fallback_always {
+                                                            "forced_checking"
+                                                        } else {
+                                                            "active"
+                                                        }
+                                                        .into(),
+                                                    );
+                                                    status.fallback_retry_after_seconds = None;
+                                                    if status.network_dns_yielded && persistent && value.manage_system_dns {
+                                                        beat(paths, &mut status);
+                                                        if let Ok(receipt) = os::network(paths, "activate") {
+                                                            status.system_dns_changed = activation_confirmed(&receipt);
+                                                            if status.system_dns_changed {
+                                                                status.network_dns_yielded = false;
+                                                            }
+                                                        }
+                                                        inspector.invalidate();
+                                                    }
+                                                    if !value.encrypted_fallback_always {
+                                                        fallback_rt.engaged();
+                                                    }
+                                                } else {
+                                                    child.clear_encrypted_fallback(
+                                                        paths,
+                                                        port,
+                                                        doh,
+                                                        root_path,
+                                                        &mut status,
+                                                    )?;
+                                                    recursive_health.engine_changed();
+                                                    recursive_health.set_forwarding(false);
+                                                    status.resolution_mode = "direct".into();
+                                                    status.fallback_label = None;
+                                                    status.fallback_state = value
+                                                        .encrypted_fallback
+                                                        .as_ref()
+                                                        .map(|_| "standby".into());
+                                                    status.fallback_retry_after_seconds = None;
+                                                }
+                                            } else {
+                                                let (fb_state, fb_retry) = compute_fallback_state(
+                                                    &value,
+                                                    child.active_forward.as_ref(),
+                                                    &recursive_health.view.state,
+                                                    recovery.offline(),
+                                                    &fallback_rt,
+                                                );
+                                                status.fallback_state = fb_state;
+                                                status.fallback_retry_after_seconds = fb_retry;
+                                            }
+                                        }
+                                    }
                                     beat(paths, &mut status);
                                     let previous_policy = crate::filtering::signature();
                                     apply_config(
                                         paths,
                                         port,
                                         doh,
-                                        active
-                                            .as_ref()
-                                            .filter(|_| status.root_in_use)
-                                            .map(|r| r.zone.as_path()),
+                                        root_path,
                                         engine.as_ref().and_then(|child| child.lan.as_deref()).unwrap_or_default(),
+                                        engine.as_ref().and_then(|child| child.active_forward.as_ref()),
                                     )?;
                                     beat(paths, &mut status);
                                     crate::filtering::reload(paths, previous_policy)?;
@@ -1742,7 +2221,7 @@ pub fn run(
                     status.phase = "starting".into();
                     next_start = 0;
                     next_refresh = 0;
-                } else if persistent && fresh.enabled && fresh.manage_system_dns {
+                } else if persistent && fresh.enabled && fresh.manage_system_dns && !status.network_dns_yielded {
                     beat(paths, &mut status);
                     match os::network(paths, "activate") {
                         Ok(result) => {
@@ -1762,12 +2241,127 @@ pub fn run(
             }
         }
         if engine.is_some() {
-            recursive_health.set_forwarding(crate::relay::selected(paths));
+            let fresh_prefs = preferences::load(paths).unwrap_or(prefs.clone());
+            let forwarding_now = engine
+                .as_ref()
+                .is_some_and(|child| child.active_forward.is_some())
+                || crate::relay::selected(paths);
+            recursive_health.set_forwarding(forwarding_now);
             let recursion_failed = if recovery.offline() {
                 recursive_health.wait_for_network();
                 false
             } else { recursive_health.tick(paths, port) };
-            let repair = recursion_failed || local_repair;
+            let mut switched_fallback = false;
+            if fresh_prefs.relay.is_none() && !recovery.offline() {
+                let root_path = active
+                    .as_ref()
+                    .filter(|_| status.root_in_use)
+                    .map(|r| r.zone.as_path());
+                let blocked_direct = matches!(
+                    recursive_health.view.network_failure.as_deref(),
+                    Some("AUTHORITATIVE_DNS_REFUSED" | "AUTHORITATIVE_DNS_UNREACHABLE")
+                );
+                if let Some(ref chosen) = fresh_prefs.encrypted_fallback {
+                    let in_encrypted = engine
+                        .as_ref()
+                        .is_some_and(|c| c.active_forward.is_some());
+                    if !in_encrypted
+                        && (fresh_prefs.encrypted_fallback_always
+                            || (recursive_health.view.state == "degraded" && blocked_direct))
+                        && fallback_rt.can_attempt(Instant::now())
+                    {
+                        if let Some(ref mut child) = engine {
+                            match child.apply_encrypted_fallback(
+                                paths,
+                                port,
+                                doh,
+                                root_path,
+                                chosen,
+                                &mut status,
+                            ) {
+                                Ok(()) => {
+                                    recursive_health.engine_changed();
+                                    recursive_health.set_forwarding(true);
+                                    status.resolution_mode = "encrypted".into();
+                                    status.fallback_label = Some(chosen.label.clone());
+                                    if fresh_prefs.encrypted_fallback_always {
+                                        fallback_rt.reset();
+                                    } else {
+                                        fallback_rt.engaged();
+                                    }
+                                    switched_fallback = true;
+                                }
+                                Err(_) => {
+                                    fallback_rt.failed();
+                                }
+                            }
+                        }
+                    } else if in_encrypted
+                        && !fresh_prefs.encrypted_fallback_always
+                        && fallback_rt.poll_direct_reprobe(DIRECT_REPROBE_INTERVAL)
+                    {
+                        if let Some(ref mut child) = engine {
+                            if child
+                                .clear_encrypted_fallback(paths, port, doh, root_path, &mut status)
+                                .is_ok()
+                            {
+                                recursive_health.engine_changed();
+                                recursive_health.set_forwarding(false);
+                                status.resolution_mode = "direct".into();
+                                status.fallback_label = None;
+                                fallback_rt.reset();
+                                switched_fallback = true;
+                            }
+                        }
+                    }
+                }
+                // Captive portal / port-53-blocked Wi-Fi without working DoT fallback:
+                // yield system DNS temporarily to the network rather than stranding
+                // localhost, and automatically reclaim when direct port 53 returns.
+                let still_direct = engine.as_ref().is_some_and(|c| c.active_forward.is_none());
+                if persistent && fresh_prefs.manage_system_dns && still_direct {
+                    if !status.network_dns_yielded
+                        && !switched_fallback
+                        && recursive_health.view.state == "degraded"
+                        && blocked_direct
+                        && (fresh_prefs.encrypted_fallback.is_none() || fallback_rt.transition_failed)
+                    {
+                        beat(paths, &mut status);
+                        if stop_network_and_wfp(paths, &mut status, &mut inspector).is_ok() {
+                            status.network_dns_yielded = true;
+                            status.resolution_mode = "network".into();
+                            status.fallback_label = None;
+                            fallback_rt.yielded();
+                            switched_fallback = true;
+                        }
+                    } else if status.network_dns_yielded
+                        && fallback_rt.poll_direct_reprobe(YIELD_REPROBE_INTERVAL)
+                    {
+                        beat(paths, &mut status);
+                        if let Ok(receipt) = os::network(paths, "activate") {
+                            if activation_confirmed(&receipt) {
+                                status.system_dns_changed = true;
+                                status.network_dns_yielded = false;
+                                status.resolution_mode = "direct".into();
+                                recursive_health.engine_changed();
+                                fallback_rt.reset();
+                                inspector.invalidate();
+                                switched_fallback = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let (fb_state, fb_retry) = compute_fallback_state(
+                &fresh_prefs,
+                engine.as_ref().and_then(|c| c.active_forward.as_ref()),
+                &recursive_health.view.state,
+                recovery.offline(),
+                &fallback_rt,
+            );
+            status.fallback_state = fb_state;
+            status.fallback_retry_after_seconds = fb_retry;
+            let repair = (!switched_fallback && !status.network_dns_yielded && recursion_failed) || local_repair;
             status.health = recursive_health.view.clone();
             if repair {
                 status.running = false;
@@ -1782,6 +2376,11 @@ pub fn run(
                     Ok(child) => {
                         last_lan_check = Instant::now();
                         recursive_health.engine_changed();
+                        if child.active_forward.is_some() && !fresh_prefs.encrypted_fallback_always {
+                            fallback_rt.engaged();
+                        } else {
+                            fallback_rt.reset();
+                        }
                         engine = Some(child);
                         status.running = true;
                         status.phase = if current.is_some() { "recursive_local_root" } else { "recursive_remote_root" }.into();
@@ -2108,5 +2707,110 @@ mod tests {
         let q = query("korben.info", "A").unwrap();
         assert_eq!(q[11], 1);
         assert!(q.ends_with(&[0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 0]));
+    }
+    #[test]
+    fn forwards_match_accepts_only_exact_expected_upstream_addresses() {
+        let quad9 = crate::encrypted_fallback::presets().into_iter().next().unwrap();
+        assert!(forwards_match("", None));
+        assert!(forwards_match("\n  \n", None));
+        assert!(!forwards_match(". IN forward 9.9.9.10 149.112.112.10\n", None));
+        assert!(forwards_match(". IN forward 9.9.9.10 149.112.112.10\n", Some(&quad9)));
+        assert!(forwards_match(". IN forward 149.112.112.10 9.9.9.10\n", Some(&quad9)));
+        assert!(!forwards_match(". IN forward 1.1.1.1 1.0.0.1\n", Some(&quad9)));
+        assert!(!forwards_match(". IN forward 9.9.9.10\n", Some(&quad9)));
+        assert!(!forwards_match("example.org. IN forward 9.9.9.10 149.112.112.10\n", Some(&quad9)));
+        assert!(!forwards_match(". IN forward 9.9.9.10 149.112.112.10\ncom. IN forward 1.1.1.1\n", Some(&quad9)));
+    }
+    #[test]
+    fn configure_fallback_transitions_match_immediate_standby_and_relay_rules() {
+        let presets = crate::encrypted_fallback::presets();
+        let quad9 = presets[0].clone();
+        let cloudflare = presets[2].clone();
+        let base = preferences::Preferences::default();
+
+        // Standby selection while direct stays direct.
+        let standby = preferences::Preferences {
+            encrypted_fallback: Some(quad9.clone()),
+            encrypted_fallback_always: false,
+            ..base.clone()
+        };
+        assert_eq!(target_forward_on_configure(&base, &standby, None), None);
+
+        // Enabling "use now" engages the chosen upstream.
+        let forced = preferences::Preferences {
+            encrypted_fallback: Some(quad9.clone()),
+            encrypted_fallback_always: true,
+            ..base.clone()
+        };
+        assert_eq!(target_forward_on_configure(&standby, &forced, None), Some(quad9.clone()));
+
+        // Turning off "use now" returns to direct recursion.
+        assert_eq!(target_forward_on_configure(&forced, &standby, Some(&quad9)), None);
+
+        // Switching provider while already in automatic fallback replaces it.
+        let switched = preferences::Preferences {
+            encrypted_fallback: Some(cloudflare.clone()),
+            encrypted_fallback_always: false,
+            ..base.clone()
+        };
+        assert_eq!(
+            target_forward_on_configure(&standby, &switched, Some(&quad9)),
+            Some(cloudflare.clone())
+        );
+
+        // Clearing fallback leaves encrypted mode.
+        assert_eq!(target_forward_on_configure(&forced, &base, Some(&quad9)), None);
+
+        // Relay pauses fallback.
+        let relayed = preferences::Preferences {
+            encrypted_fallback: Some(quad9.clone()),
+            encrypted_fallback_always: true,
+            relay: Some(crate::relay::Selection::Official),
+            ..base.clone()
+        };
+        assert_eq!(target_forward_on_configure(&forced, &relayed, Some(&quad9)), None);
+    }
+    #[test]
+    fn compute_fallback_state_reports_truthful_modes_and_pauses_under_relay() {
+        let quad9 = crate::encrypted_fallback::presets().into_iter().next().unwrap();
+        let mut rt = FallbackRuntime::default();
+        let mut prefs = preferences::Preferences::default();
+        assert_eq!(compute_fallback_state(&prefs, None, "healthy", false, &rt), (None, None));
+
+        prefs.encrypted_fallback = Some(quad9.clone());
+        assert_eq!(
+            compute_fallback_state(&prefs, None, "healthy", false, &rt),
+            (Some("standby".into()), None)
+        );
+        assert_eq!(
+            compute_fallback_state(&prefs, None, "checking", false, &rt),
+            (Some("waiting_direct_probe".into()), None)
+        );
+        assert_eq!(
+            compute_fallback_state(&prefs, Some(&quad9), "healthy", false, &rt),
+            (Some("active".into()), None)
+        );
+        assert_eq!(
+            compute_fallback_state(&prefs, Some(&quad9), "offline", true, &rt),
+            (Some("offline".into()), None)
+        );
+
+        prefs.encrypted_fallback_always = true;
+        assert_eq!(
+            compute_fallback_state(&prefs, Some(&quad9), "checking", false, &rt),
+            (Some("forced_checking".into()), None)
+        );
+        assert_eq!(
+            compute_fallback_state(&prefs, Some(&quad9), "healthy", false, &rt),
+            (Some("active".into()), None)
+        );
+
+        rt.failed();
+        let (state, retry) = compute_fallback_state(&prefs, None, "degraded", false, &rt);
+        assert_eq!(state.as_deref(), Some("retry_wait"));
+        assert!(retry.is_some_and(|s| s >= 1));
+
+        prefs.relay = Some(crate::relay::Selection::Official);
+        assert_eq!(compute_fallback_state(&prefs, None, "healthy", false, &rt), (None, None));
     }
 }

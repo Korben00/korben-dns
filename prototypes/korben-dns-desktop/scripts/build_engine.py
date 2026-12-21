@@ -183,6 +183,12 @@ def main():
     for path in (PROJECT/'helpers').iterdir():
         if path.is_file(): shutil.copy2(path,engine/'helpers'/path.name)
     shutil.copy2(MAC/'resources/root.ds',engine/'resources/root.ds')
+    if windows:
+        ca_src = Path('/etc/ssl/certs/ca-certificates.crt')
+        ca_data = ca_src.read_bytes()
+        if b'-----BEGIN CERTIFICATE-----' not in ca_data:
+            raise RuntimeError('System CA bundle missing or invalid: ' + str(ca_src))
+        (engine/'resources/ca-bundle.pem').write_bytes(ca_data)
     (engine/'provenance.json').write_text(json.dumps(records,indent=2)+'\n')
     print(engine,flush=True)
 

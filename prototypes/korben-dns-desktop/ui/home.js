@@ -1,4 +1,5 @@
 import {activeRelay} from './relay.js';
+import {activeFallback} from './fallback.js';
 import {canonicalIP} from './domain.js';
 
 export const homeStrings = {
@@ -47,6 +48,8 @@ export const homeStrings = {
  madeWithLove:['Made with ❤️ by Korben','Fait avec ❤️ par Korben'],
  madeWithLovePrefix:['Made with ❤️ by','Fait avec ❤️ par'],
  supportMe:['Support me','Soutenez-moi'],
+ networkYielded:['Network DNS','DNS du réseau'],
+ networkYieldedHint:['This network blocks direct DNS. Network DNS is used temporarily; local filtering and DNSSEC are paused until direct access returns.','Ce réseau bloque le DNS direct. Les DNS du réseau sont utilisés temporairement ; le filtrage et DNSSEC sont en pause jusqu’au retour de l’accès direct.'],
 };
 
 export const canRestore = snapshot => snapshot.installed===true&&snapshot.owner_matches===true;
@@ -65,12 +68,14 @@ export function testContext(snapshot) {
  const {status,preferences,network,filtering}=snapshot;
  if(!powerConfirmed(snapshot,true))return null;
  return JSON.stringify([status.controller_pid,status.engine_generation,status.resolution_mode,status.fallback_label,
-  network?.route,preferences.manage_system_dns,preferences.relay,preferences.zones,preferences.filtering,
+  network?.route,preferences.manage_system_dns,preferences.relay,preferences.encrypted_fallback,
+  preferences.encrypted_fallback_always,preferences.zones,preferences.filtering,
   filtering?.rules,filtering?.sources]);
 }
 
 export function connectionReport(reply,translate,language) {
  const local=reply?.local,system=reply?.system_uses_app;
+ const targetDomain=local?.domain||reply?.domain||'korben.info';
  const valid=local?.rcode===0&&local.result==='NOERROR'&&Array.isArray(local.addresses)&&
   local.addresses.some(address=>typeof address==='string'&&!address.includes(':')&&canonicalIP(address));
  const failure={2:'SERVFAIL',3:'NXDOMAIN',5:'REFUSED'}[local?.rcode];
@@ -78,7 +83,7 @@ export function connectionReport(reply,translate,language) {
  const timing=Number.isFinite(local?.duration_ms)&&local.duration_ms>=0?
   ` · ${local.duration_ms.toLocaleString(language,{maximumFractionDigits:1})} ms`:'';
  const route=translate(system===true?'routeOK':system===false?'routeFailed':'routeUnknown');
- return {ok:valid&&system===true,text:`korben.info · ${answer}${timing}\n${route}`};
+ return {ok:valid&&system===true,text:`${targetDomain} · ${answer}${timing}\n${route}`};
 }
 
 function refusalState(snapshot, language, translate) {
@@ -138,7 +143,7 @@ function refusalState(snapshot, language, translate) {
 
 function resolverState(snapshot,pending,pollError,slowPoll,translate,language) {
  const {status,installed,preferences,network}=snapshot;
- const active=status?.running===true,health=status?.health,relay=activeRelay(status,translate);
+ const active=status?.running===true,health=status?.health,relay=activeRelay(status,translate),fallback=activeFallback(status);
  const message=(title,hint,tone='warning')=>({title:translate(title),hint:translate(hint),tone});
  if(pending)return pending.enabled?message('starting','pending','working'):message('stopping','stoppingHint','working');
  if(pollError)return message('uncertain','staleHint');
@@ -157,16 +162,19 @@ function resolverState(snapshot,pending,pollError,slowPoll,translate,language) {
  }
  if(powerConfirmed(snapshot,false))return message('off',network?.route?.local_default?'paused':'pausedNetwork','quiet');
  if(!powerConfirmed(snapshot,true))return message('uncertain','checkingHint');
+ if(status?.network_dns_yielded===true||status?.resolution_mode==='network')return message('networkYielded','networkYieldedHint','warning');
  if(health?.state==='offline')return message('offline','offlineHint');
  if(['degraded','recovering'].includes(health?.state)){
   const reason=health.network_failure??health.upstream_attempt_reason;
-  if(!relay&&!preferences.relay){
+  if(!relay&&!preferences.relay&&!fallback){
    if(reason==='AUTHORITATIVE_DNS_REFUSED')return message('authorityRefused','authorityRefusedHint','failure');
    if(reason==='AUTHORITATIVE_DNS_UNREACHABLE')return message('authorityUnreachable','authorityUnreachableHint','failure');
   }
   return message('degraded','degradedHint','failure');
  }
- if(!health?.state||health.state==='checking')return message('checking',relay?'checkingHint':'checkingPublicHint','working');
+ if(!health?.state||health.state==='checking')return fallback
+  ?{title:translate('checking'),hint:translate('fallbackStateChecking').replace('{name}',fallback),tone:'working'}
+  :message('checking',relay?'checkingHint':'checkingPublicHint','working');
  if(health.state==='policy_limited')return message('limited','limitedHint');
  const age=Date.now()/1000-health.checked_at;
  if(!Number.isFinite(health.checked_at)||age<0||age>150)return message('uncertain','checkingHint');
@@ -174,6 +182,7 @@ function resolverState(snapshot,pending,pollError,slowPoll,translate,language) {
  if(health.state!=='healthy')return message('uncertain','checkingHint');
  if(preferences?.manage_system_dns!==false&&network?.route?.wireguard_conflict===true)return message('wireguardConflict','wireguardConflictHint','warning');
  if(relay)return {title:relay,hint:translate('relayActiveHint'),tone:'ready'};
+ if(fallback)return {title:translate('fallbackActiveTitle').replace('{name}',fallback),hint:translate('fallbackActiveHint').replace('{name}',fallback),tone:'ready'};
  return message('on','ready','ready');
 }
 
@@ -234,6 +243,7 @@ export function renderHome({snapshot,pending,busy,editable,slowPoll=false,pollEr
     </button>
    </div><p class="explanation">${esc(state.hint)}</p>
    ${!pending&&!pollError&&!slowPoll&&preferences?.enabled&&(status?.clock_wrong||waiting)?`<button id="power-off" class="danger" ${busy?'disabled':''}>${esc(t('disable'))}</button>`:''}
+   ${!preferences?.encrypted_fallback&&!preferences?.relay&&(status?.network_dns_yielded===true||(state.tone==='failure'&&(snapshot.startup_diagnostics?.last_engine_failure?.code==='port_53_blocked'||['AUTHORITATIVE_DNS_REFUSED','AUTHORITATIVE_DNS_UNREACHABLE'].includes(status?.health?.network_failure))))?`<button class="help-link" data-page="general">${esc(t('fallbackConfigureShortcut'))}</button>`:''}
    ${state.tone==='failure'?`<button class="help-link" data-page="help">${esc(t('help'))} →</button>`:''}
   </section>
   <section class="card">
