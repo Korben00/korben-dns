@@ -977,7 +977,7 @@ pub fn guard(state: &Path, parent: u32, child: u32, birth: &str) -> Result<()> {
         if !alive(parent)
             || process_birth(parent).ok().as_deref() != Some(&parent_birth)
             || now + 5 < wall
-            || heartbeat.elapsed() > Duration::from_secs(30)
+            || heartbeat.elapsed() > Duration::from_secs(45)
             || expired
         {
             let reason = if !alive(parent) {

@@ -101,7 +101,7 @@ def main():
     shutil.copytree(unbound_patches.PATCHES, notices / 'Unbound-patches')
     for name in ['LICENSE', 'NOTICE', 'LICENSING.md']:
         shutil.copy2(PROJECT / name, notices / ('KORBEN-DNS-' + name))
-    for package in ["unbound-1.26.2", "ldns-1.9.2"]:
+    for package in ["unbound-1.26.3", "ldns-1.9.2"]:
         candidates = [PROJECT / "vendor-build" / package / name for name in ["LICENSE", "LICENSE.txt", "COPYING"]]
         source = next((f for f in candidates if f.exists()), None)
         if source is None: raise RuntimeError(f"Missing license: {package}")

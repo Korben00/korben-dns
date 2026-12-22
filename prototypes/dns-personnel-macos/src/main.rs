@@ -40,6 +40,7 @@ fn execute() -> Result<()> {
             "--file",
             "--name",
             "--type",
+            "--seconds",
             "--parent",
             "--daemon",
             "--root-lease-seconds",
@@ -84,6 +85,7 @@ fn execute() -> Result<()> {
     }
     match command {
         "inspect" | "configure" | "start" | "stop" | "refresh-root" | "refresh-filters"
+        | "pause-filters" | "flush-domain" | "add-dnssec-exception" | "remove-dnssec-exception"
         | "check-filter" | "reconnect"
             if command != "stop" || dns_personnel::preferences::managed(&paths) =>
         {
@@ -101,6 +103,25 @@ fn execute() -> Result<()> {
                 "start" => Request::Start,
                 "refresh-root" => Request::RefreshRoot,
                 "refresh-filters" => Request::RefreshFilters,
+                "pause-filters" => Request::PauseFilters {
+                    seconds: value("--seconds")?
+                        .unwrap_or_else(|| "0".into())
+                        .parse::<u64>()
+                        .map_err(|_| "Durée invalide".to_owned())?,
+                },
+                "flush-domain" => Request::FlushDomain {
+                    domain: value("--name")?.ok_or("--name requis")?,
+                },
+                "add-dnssec-exception" => Request::AddDnssecException {
+                    domain: value("--name")?.ok_or("--name requis")?,
+                    seconds: value("--seconds")?
+                        .unwrap_or_else(|| "900".into())
+                        .parse::<u64>()
+                        .map_err(|_| "Durée invalide".to_owned())?,
+                },
+                "remove-dnssec-exception" => Request::RemoveDnssecException {
+                    domain: value("--name")?.ok_or("--name requis")?,
+                },
                 "reconnect" => Request::Reconnect,
                 "check-filter" => Request::CheckFilter {
                     domain: value("--name")?.ok_or("--name requis")?,
@@ -108,6 +129,10 @@ fn execute() -> Result<()> {
                 _ => Request::Stop,
             };
             println!("{}", dns_personnel::ipc::client(&paths, &request)?);
+        }
+        "check-updates" => {
+            let result = dns_personnel::updates::check_now(&paths, env!("CARGO_PKG_VERSION"))?;
+            println!("{}", serde_json::to_string(&result).map_err(|e| e.to_string())?);
         }
         "manage" => dns_personnel::service::manager(
             &paths,
@@ -180,7 +205,11 @@ fn execute() -> Result<()> {
                     let text = String::from_utf8_lossy(&bytes);
                     let lines = text
                         .lines()
-                        .filter(|l| !l.contains(" query: ") && !l.contains(" reply: "))
+                        .filter(|l| {
+                            !l.contains(" query: ")
+                                && !l.contains(" reply: ")
+                                && !l.contains(" rpz: applied ")
+                        })
                         .collect::<Vec<_>>();
                     logs.insert(
                         name.into(),

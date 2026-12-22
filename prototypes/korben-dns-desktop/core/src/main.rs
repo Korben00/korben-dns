@@ -199,6 +199,30 @@ fn execute() -> Result<()> {
         "inspect" => service::call(&ipc::Request::Inspect)?,
         "refresh-root" => service::call(&ipc::Request::RefreshRoot)?,
         "refresh-filters" => service::call(&ipc::Request::RefreshFilters)?,
+        "pause-filters" => service::call(&ipc::Request::PauseFilters {
+            seconds: value("--seconds")
+                .unwrap_or_else(|_| "0".into())
+                .parse()
+                .map_err(|_| "Invalid duration")?,
+        })?,
+        "flush-domain" => service::call(&ipc::Request::FlushDomain {
+            domain: value("--name")?,
+        })?,
+        "add-dnssec-exception" => service::call(&ipc::Request::AddDnssecException {
+            domain: value("--name")?,
+            seconds: value("--seconds")
+                .unwrap_or_else(|_| "900".into())
+                .parse()
+                .map_err(|_| "Invalid duration")?,
+        })?,
+        "remove-dnssec-exception" => service::call(&ipc::Request::RemoveDnssecException {
+            domain: value("--name")?,
+        })?,
+        "check-updates" => serde_json::to_value(korben_dns_core::updates::check_now(
+            &service::paths(),
+            env!("CARGO_PKG_VERSION"),
+        )?)
+        .map_err(|e| e.to_string())?,
         "check-filter" => service::call(&ipc::Request::CheckFilter {
             domain: value("--name")?,
         })?,

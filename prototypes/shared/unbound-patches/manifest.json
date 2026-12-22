@@ -1,22 +1,22 @@
 [
   {
-    "version": "1.26.2",
+    "version": "1.26.3",
     "filename": "worker-rpz-client-info-all-types.patch",
     "patch_sha256": "d2d792d7ab044313a09509c189fc1095f02de38e0d8797b30f8de262a4512c47",
     "target": "daemon/worker.c",
-    "before_sha256": "dfae24317133d5c4544cf24842fd634135596ddfbcb9d32eabf2939235ca3a30",
-    "after_sha256": "526b39b45689d7313a5c182e010981f5577cc16e4c428ff27ad99647d0f4e5d6"
+    "before_sha256": "6f028366d5144994dcc061a2178021551d971006acfa44e08eefa0d1350d34e7",
+    "after_sha256": "d88a536334c8d64e025a641bb3d657682e7e4e7031c3d7aadd7f48d81105b385"
   },
   {
-    "version": "1.26.2",
+    "version": "1.26.3",
     "filename": "outnet-kdr2-transport-c.patch",
-    "patch_sha256": "3acd973205e3cd82beb5a622dc0cee3e7ade0e7aeff4e7b5c6ce9df37cd2735c",
+    "patch_sha256": "3c00b6b1faf5195f95c16ffc8604524f81345739776d1de58191a0c34cd4c4fa",
     "target": "services/outside_network.c",
-    "before_sha256": "ac4be2215882c6b2169ea7bdf4b6bca0c060ca6e9d26d2511eb3777a7da98cc6",
-    "after_sha256": "b12e5cfa83d2256c2c5f73b448352ed97216f61d2feb81246b9f76ef017c46a2"
+    "before_sha256": "466076186fad5d23cc35af241401a6c49bbc755e79299529a439ab51fd2882f4",
+    "after_sha256": "4ee8b4eab0521770253b5832f729d68966090dff3437cc0c6875c11ac306526f"
   },
   {
-    "version": "1.26.2",
+    "version": "1.26.3",
     "filename": "outnet-kdr2-transport-h.patch",
     "patch_sha256": "073991a5d84e3ec91211b4d1a056e5393a7fa555b49fb0b18cfcd3aa6963a01f",
     "target": "services/outside_network.h",
@@ -24,11 +24,11 @@
     "after_sha256": "122482b5eb26e1adf24ff5cde652b477f1d38c7ae92936fc0be3eba7a8265752"
   },
   {
-    "version": "1.26.2",
+    "version": "1.26.3",
     "filename": "listen-inherited-fds-c.patch",
     "patch_sha256": "152dbdcab44be0317e5758de979ef523e2746285c0d40cf88eeb858be13bff17",
     "target": "services/listen_dnsport.c",
-    "before_sha256": "9e868f863f82c8a23aac9a3a8fc46df6dfd92f6a6b343724d7f6f879167d3d72",
-    "after_sha256": "5b4ddd107848d4d9f3ebc94bfbad8d287342a9f11d28ef0e93337cfe56bd9dcc"
+    "before_sha256": "15a3de7d9eb03fa3494bf134923a82922fec923b351620b19f3f9bf205d8b1f0",
+    "after_sha256": "7735b247b0d6022934ebc96b822e54c70f83f9c8933eca68b65fa7f25566e4b4"
   }
 ]

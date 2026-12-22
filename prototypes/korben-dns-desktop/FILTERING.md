@@ -11,7 +11,7 @@ adresses des serveurs faisant autorité ou des données de validation DNSSEC.
 Bloquer un nom de serveur DNS reste donc effectif lorsqu’un client le demande,
 sans empêcher Unbound de résoudre d’autres domaines qui dépendent de ce serveur.
 Les alias CNAME restent filtrés pour tous les types, notamment A, AAAA, TXT et
-HTTPS. Un correctif local d’Unbound 1.26.2 conserve les informations client
+HTTPS. Un correctif local d’Unbound 1.26.3 conserve les informations client
 nécessaires à ces contrôles ; il est appliqué après vérification de la signature
 amont et identifié dans les sources et la provenance du moteur.
 

@@ -10,7 +10,7 @@ the existing allow ACLs for loopback and optional LAN clients. Default refuse
 ACLs and listener selection are unchanged. Internal iterator and validator
 dependency lookups have no client tag.
 
-Unbound 1.26.2 supplies client information only for A, AAAA and ANY requests.
+Unbound 1.26.3 supplies client information only for A, AAAA and ANY requests.
 With tags alone, CNAME-target blocks could therefore be bypassed for TXT and
 HTTPS. A small local correction supplies that information for every client
 query type when RPZ is enabled, while preserving the response-IP-only

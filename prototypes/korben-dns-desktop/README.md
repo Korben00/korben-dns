@@ -110,6 +110,14 @@ persiste. Aucun résolveur tiers ou assouplissement DNSSEC n’est ajouté.
   (`Quitter`) ; affichage du **DNS actuel** et test distinct du moteur local et du
   chemin réellement utilisé par le système. Les VPN qui imposent leur propre DNS
   sont signalés par ce test.
+- **Cohabitation Linux avec NetBird (sans `systemd-resolved`)** : NetBird crée
+  son interface WireGuard (`wt0`) hors NetworkManager et réécrit directement
+  `/etc/resolv.conf`. Pour qu’il relaie automatiquement vers `127.0.0.1` (KORBEN
+  DNS) tout ce qui ne relève pas de son réseau privé, lancez une fois après
+  l’activation de KORBEN DNS :
+  `netbird down && sudo cp /run/NetworkManager/resolv.conf /etc/resolv.conf && netbird up`.
+  KORBEN DNS détecte automatiquement NetBird et confirme que le trafic système
+  passe bien par le moteur local.
 - Service à la demande, lié au processus de l’app. Désactiver ou quitter arrête
   le moteur, retire les règles locales (y compris les filtres WFP KORBEN DNS sous
   Windows) et rétablit automatiquement les DNS précédents du réseau, sans boîte

@@ -431,8 +431,9 @@ pub(crate) fn begin_direct_trial(paths: &Paths, previous: &Upstream, deadline: s
 /// configuration generation. Confirm the actual forward table once more: a
 /// successful answer through a reintroduced forward is never sovereign.
 pub(crate) fn commit_direct_trial(paths: &Paths, deadline: std::time::Instant) -> Result<()> {
+    let forwards = crate::runtime::trial_control(paths, &["list_forwards"], deadline)?;
     if crate::network_yield::mode() != Mode::Encrypted || forwarding().is_some()
-        || !crate::runtime::trial_control(paths, &["list_forwards"], deadline)?.trim().is_empty()
+        || !crate::runtime::forwards_match_for_paths(paths, &forwards, None)
     {
         return Err("Direct recursion trial still has an encrypted forward".into());
     }

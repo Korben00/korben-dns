@@ -142,6 +142,52 @@ def resolved_default_links():
         chosen = [key for key in dns if key == "global" or "yes" in defaults.get(key, [])]
     return dns, chosen
 
+def netbird_links():
+    found = []
+    raw = run(ip_bin(), "-j", "-d", "link", "show", check=False)
+    if raw:
+        try:
+            for link in json.loads(raw):
+                name = link.get("ifname")
+                kind = link.get("linkinfo", {}).get("info_kind")
+                if name and "UP" in link.get("flags", []) and (name == "wt0" or (name.startswith("wt") and kind in ("wireguard", "tun"))):
+                    found.append(name)
+        except ValueError:
+            pass
+    return list(dict.fromkeys(found))
+
+def interface_networks(interface):
+    nets = []
+    raw = run(ip_bin(), "-j", "address", "show", "dev", interface, check=False)
+    if not raw:
+        return nets
+    try:
+        for link in json.loads(raw):
+            for addr in link.get("addr_info", []):
+                local = addr.get("local")
+                prefix = addr.get("prefixlen")
+                if local is not None and prefix is not None:
+                    try:
+                        nets.append(ipaddress.ip_network(f"{local}/{prefix}", strict=False))
+                    except ValueError:
+                        pass
+    except ValueError:
+        pass
+    return nets
+
+def resolv_file_text():
+    try:
+        return RESOLV.read_text()
+    except OSError:
+        return ""
+
+def has_netbird_resolv_marker(text):
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#") and "netbird" in stripped.lower():
+            return True
+    return False
+
 def resolv_file_servers():
     values = []
     for line in RESOLV.read_text().splitlines():
@@ -157,37 +203,78 @@ def servers():
 
 def route_info():
     wg_dns = set()
+    netbird = False
     if shutil.which("resolvectl") and run("systemctl", "is-active", "systemd-resolved", check=False) == "active":
         dns_map, chosen = resolved_default_links()
         dns = list(dict.fromkeys(value for key in chosen for value in dns_map[key]))
         if any(v not in LOCAL and v not in TAILSCALE for v in dns):
             wg = set(wireguard_links())
+            nb = set(netbird_links())
             for key in chosen:
-                if key in wg:
+                if key in wg or key in nb:
                     for value in dns_map.get(key, []):
                         address = canonical_ip(value)
                         if address:
                             wg_dns.add(address)
+                    if key in nb:
+                        netbird = True
     else:
+        resolv_text = resolv_file_text()
         dns = resolv_file_servers()
-        if any(v not in LOCAL and v not in TAILSCALE for v in dns):
-            wg = wireguard_links()
+        non_local = [v for v in dns if v not in LOCAL and v not in TAILSCALE]
+        if non_local:
+            nb_marker = has_netbird_resolv_marker(resolv_text)
+            nb_ifaces = netbird_links()
+            wg = list(dict.fromkeys(wireguard_links() + nb_ifaces))
+            if nb_marker:
+                netbird = True
             if wg:
                 nm = shutil.which("nmcli") and run("nmcli", "-t", "-f", "RUNNING", "general", check=False) == "running"
+                wg_nets = []
+                nb_nets = []
                 for interface in wg:
                     if nm:
                         wg_dns.update(nm_device_dns(interface))
                     wg_dns.update(resolvconf_interface_dns(interface))
+                    nets = interface_networks(interface)
+                    wg_nets.extend(nets)
+                    if interface in nb_ifaces:
+                        nb_nets.extend(nets)
+                cgnat = ipaddress.ip_network("100.64.0.0/10")
+                loopback_v4 = ipaddress.ip_network("127.0.0.0/8")
+                for server in non_local:
+                    addr_str = canonical_ip(server)
+                    if not addr_str:
+                        continue
+                    try:
+                        ip_obj = ipaddress.ip_address(addr_str)
+                    except ValueError:
+                        continue
+                    in_wg_net = any(ip_obj.version == n.version and ip_obj in n for n in wg_nets)
+                    in_nb_net = any(ip_obj.version == n.version and ip_obj in n for n in nb_nets)
+                    is_local_stub = ip_obj.version == 4 and ip_obj in loopback_v4
+                    if nb_marker or in_wg_net or (nb_ifaces and (in_nb_net or is_local_stub or (ip_obj.version == 4 and ip_obj in cgnat))):
+                        wg_dns.add(addr_str)
+                        if nb_marker or nb_ifaces:
+                            netbird = True
+            elif nb_marker:
+                for server in non_local:
+                    addr_str = canonical_ip(server)
+                    if addr_str:
+                        wg_dns.add(addr_str)
     tailscale = any(v in TAILSCALE for v in dns)
     wg_active = [v for v in dns if v not in LOCAL and v not in TAILSCALE and canonical_ip(v) in wg_dns]
     wg_override = bool(wg_active) and not tailscale
-    return {
+    info = {
         "local_default": bool(dns) and all(v in LOCAL for v in dns),
         "tailscale_override": tailscale,
         "wireguard_override": wg_override,
         "wireguard_conflict": wg_override and any(v in LOCAL for v in dns),
         "default_servers": dns,
     }
+    if netbird and not tailscale and not info["local_default"]:
+        info["netbird_override"] = True
+    return info
 
 def inspect():
     lan = []

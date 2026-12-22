@@ -9,7 +9,7 @@ use std::{
     net::{IpAddr, ToSocketAddrs},
     process::Command,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::Duration,
@@ -20,13 +20,78 @@ const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RULES: usize = 500_000;
 const REFRESH: u64 = 24 * 3600;
 static FORCE: AtomicBool = AtomicBool::new(false);
+static PAUSED_UNTIL: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: Mutex<Option<Arc<Policy>>> = Mutex::new(None);
 static SIGNATURE: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 static VIEW: Mutex<View> = Mutex::new(View {
     updating: false,
     sources: Vec::new(),
     rules: 0,
+    paused_until: 0,
 });
+/// RPZ zones suspended during a temporary filter pause (user allowlists stay
+/// enabled so private names and exceptions remain untouched).
+pub const PAUSE_RPZ_ZONES: [&str; 2] = [
+    "personal.korben-dns.invalid",
+    "filters.korben-dns.invalid",
+];
+pub const MAX_PAUSE_SECONDS: u64 = 3600;
+
+pub fn pause_for(seconds: u64) -> Result<u64> {
+    if seconds == 0 {
+        PAUSED_UNTIL.store(0, Ordering::Relaxed);
+        if let Ok(mut view) = VIEW.lock() {
+            view.paused_until = 0;
+        }
+        return Ok(0);
+    }
+    if seconds > MAX_PAUSE_SECONDS {
+        return Err("Durée de pause invalide (60 minutes maximum).".into());
+    }
+    let until = now().saturating_add(seconds);
+    PAUSED_UNTIL.store(until, Ordering::Relaxed);
+    if let Ok(mut view) = VIEW.lock() {
+        view.paused_until = until;
+    }
+    Ok(until)
+}
+
+pub fn paused_until() -> u64 {
+    let until = PAUSED_UNTIL.load(Ordering::Relaxed);
+    if until > now() {
+        until
+    } else {
+        0
+    }
+}
+
+pub fn is_paused() -> bool {
+    paused_until() > 0
+}
+
+/// Returns true once when a previously active pause has reached its deadline.
+pub fn take_expired_pause() -> bool {
+    let until = PAUSED_UNTIL.load(Ordering::Relaxed);
+    if until > 0 && until <= now() {
+        if PAUSED_UNTIL
+            .compare_exchange(until, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            if let Ok(mut view) = VIEW.lock() {
+                view.paused_until = 0;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -44,6 +109,10 @@ pub struct Source {
     pub name: String,
     pub url: String,
     pub enabled: bool,
+    /// When enabled, bare domains/hosts entries in this list also cover their
+    /// subdomains. Disabled by default to avoid unexpected overblocking.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_subdomains: bool,
 }
 
 pub fn domain(value: &str) -> Result<String> {
@@ -205,15 +274,21 @@ pub struct SourceView {
     pub ignored: usize,
     pub updated_at: u64,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_exact_only: bool,
 }
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct View {
     pub updating: bool,
     pub sources: Vec<SourceView>,
     pub rules: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub paused_until: u64,
 }
 pub fn snapshot() -> View {
-    VIEW.lock().map(|v| v.clone()).unwrap_or_default()
+    let mut v = VIEW.lock().map(|v| v.clone()).unwrap_or_default();
+    v.paused_until = paused_until();
+    v
 }
 pub fn request_refresh() {
     FORCE.store(true, Ordering::Relaxed);
@@ -260,6 +335,18 @@ fn read_cache(paths: &Paths, source: &str) -> Option<Cached> {
 }
 fn parse_line(line: &str) -> Option<Vec<Rule>> {
     let line = line.trim();
+    // Wildcard domain lists (`*.ads.example`): accept only a single leading
+    // `*.` before a valid domain, never arbitrary globs or modifiers.
+    if let Some(rest) = line.strip_prefix("*.") {
+        if !rest.contains(['$', '/', '*', '#']) {
+            return Some(vec![Rule {
+                domain: domain(rest).ok()?,
+                subtree: true,
+                allow: false,
+            }]);
+        }
+        return None;
+    }
     // Never approximate a browser-only rule, modifier, regex, path or rewrite
     // by a wider domain rule. Report it as unsupported instead.
     if line.contains(['$', '/', '*', '#']) {
@@ -362,6 +449,10 @@ pub struct Decision {
     pub blocked: bool,
     pub reason: String,
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
 }
 fn ancestor(name: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(name), |n| n.split_once('.').map(|(_, parent)| parent))
@@ -374,6 +465,8 @@ impl Policy {
                 blocked: false,
                 reason: "user_exception".into(),
                 source: None,
+                alias: None,
+                paused: false,
             };
         }
         // Explicit personal blocks take precedence over downloaded list
@@ -384,6 +477,8 @@ impl Policy {
                 blocked: true,
                 reason: "user_block".into(),
                 source: Some("KORBEN DNS".into()),
+                alias: None,
+                paused: false,
             };
         }
         let found = self
@@ -399,6 +494,8 @@ impl Policy {
                     blocked: false,
                     reason: "list_exception".into(),
                     source: Some(m.source.clone()),
+                    alias: None,
+                    paused: false,
                 };
             }
             if blocked.is_none() {
@@ -415,21 +512,41 @@ impl Policy {
             }
             .into(),
             source: blocked.map(|m| m.source.clone()),
+            alias: None,
+            paused: false,
         }
     }
 }
 pub fn check(name: &str) -> Result<Decision> {
     let name = domain(name)?;
+    let paused = is_paused();
     let current = ACTIVE.lock().map_err(|_| "FILTER_BUSY")?;
-    Ok(current
+    let mut decision = current
         .as_ref()
         .map(|p| p.decide(&name))
         .unwrap_or(Decision {
-            domain: name,
+            domain: name.clone(),
             blocked: false,
             reason: "disabled".into(),
             source: None,
-        }))
+            alias: None,
+            paused,
+        });
+    decision.paused = paused;
+    if !decision.blocked && decision.reason == "allowed" {
+        if let Some((alias, source)) = crate::activity::observed_alias(&name) {
+            let alias_decision = current.as_ref().map(|p| p.decide(&alias));
+            if alias_decision.as_ref().is_some_and(|d| d.blocked) {
+                decision.blocked = true;
+                decision.reason = "cname_blocked".into();
+                decision.source = alias_decision
+                    .and_then(|d| d.source)
+                    .or(source);
+                decision.alias = Some(alias);
+            }
+        }
+    }
+    Ok(decision)
 }
 /// The health monitor uses bare TLDs. The public rule-input validator rejects
 /// single labels; inspect the compiled policy without relaxing that validator.
@@ -456,6 +573,15 @@ pub fn render(
     settings: &Settings,
     private: &[crate::preferences::Zone],
 ) -> Result<String> {
+    render_with_log(paths, settings, private, false)
+}
+
+pub fn render_with_log(
+    paths: &Paths,
+    settings: &Settings,
+    private: &[crate::preferences::Zone],
+    rpz_log: bool,
+) -> Result<String> {
     let settings = settings.clone().validate()?;
     let mut policy = Policy {
         personal: settings
@@ -481,6 +607,9 @@ pub fn render(
             // This error describes the previous compilation, not a failed
             // download. Recompute it after enabling/removing subscriptions.
             .filter(|e| e != "FILTER_TOTAL");
+        let has_exact_only = cached
+            .as_ref()
+            .is_some_and(|c| c.rules.iter().any(|r| !r.allow && !r.subtree));
         reports.push(SourceView {
             url: source.url.clone(),
             rules: cached.as_ref().map_or(0, |c| c.rules.len()),
@@ -491,6 +620,7 @@ pub fn render(
             } else {
                 old_error
             },
+            has_exact_only,
         });
         if !settings.enabled || !source.enabled {
             continue;
@@ -504,7 +634,10 @@ pub fn render(
                 continue;
             }
             count += cached.rules.len();
-            for rule in cached.rules {
+            for mut rule in cached.rules {
+                if source.include_subdomains && !rule.allow {
+                    rule.subtree = true;
+                }
                 let entries = if rule.subtree {
                     &mut policy.subtree
                 } else {
@@ -641,8 +774,14 @@ pub fn render(
     }
     let mut config = String::new();
     for (name, file) in ZONE_FILES {
+        let log_this = rpz_log && matches!(name, "personal" | "filters");
+        let log_line = if log_this {
+            format!("    rpz-log: yes\n    rpz-log-name: \"{name}\"\n")
+        } else {
+            "    rpz-log: no\n".to_owned()
+        };
         config.push_str(&format!(
-            "rpz:\n    name: \"{name}.korben-dns.invalid\"\n    zonefile: {}\n    rpz-log: no\n    tags: \"{CLIENT_POLICY_TAG}\"\n",
+            "rpz:\n    name: \"{name}.korben-dns.invalid\"\n    zonefile: {}\n{log_line}    tags: \"{CLIENT_POLICY_TAG}\"\n",
             crate::config::quote(&folder.join(file).to_string_lossy())?
         ));
     }
@@ -992,6 +1131,9 @@ impl Worker {
                             ignored: old.as_ref().map_or(0, |c| c.ignored),
                             updated_at: old.as_ref().map_or(0, |c| c.updated_at),
                             error: None,
+                            has_exact_only: old
+                                .as_ref()
+                                .is_some_and(|c| c.rules.iter().any(|r| !r.allow && !r.subtree)),
                         };
                         if source.enabled
                             && (force
@@ -1558,5 +1700,51 @@ mod tests {
         }
         assert!(std::fs::read_to_string(state.join("filters/personal.zone")).unwrap().contains("blocked.example.org CNAME ."));
         std::fs::remove_dir_all(state).unwrap();
+    }
+    #[test]
+    fn parses_wildcards_and_supports_per_list_include_subdomains_and_pause() {
+        let (rules, ignored) = parse("*.wild.example\nbare.example\n*bad.example\n").unwrap();
+        assert_eq!(ignored, 1);
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].subtree && rules[0].domain == "wild.example");
+        assert!(!rules[1].subtree && rules[1].domain == "bare.example");
+
+        let state = std::env::temp_dir().join(format!("dns-filter-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(state.join("filters")).unwrap();
+        let paths = Paths { project: state.clone(), state: state.clone() };
+        let url_str = "https://lists.example.org/domains.txt";
+        let cached = Cached {
+            url: url_str.into(),
+            updated_at: now(),
+            ignored: 0,
+            rules: vec![Rule { domain: "tracker.example".into(), subtree: false, allow: false }],
+        };
+        std::fs::write(cache_path(&paths, url_str), serde_json::to_vec(&cached).unwrap()).unwrap();
+
+        let mut settings = Settings {
+            enabled: true,
+            sources: vec![Source {
+                name: "BareList".into(),
+                url: url_str.into(),
+                enabled: true,
+                include_subdomains: false,
+            }],
+            ..Settings::default()
+        };
+        render(&paths, &settings, &[]).unwrap();
+        assert!(check("tracker.example").unwrap().blocked);
+        assert!(!check("sub.tracker.example").unwrap().blocked);
+
+        settings.sources[0].include_subdomains = true;
+        render(&paths, &settings, &[]).unwrap();
+        assert!(check("sub.tracker.example").unwrap().blocked);
+
+        pause_for(300).unwrap();
+        assert!(is_paused());
+        assert!(check("sub.tracker.example").unwrap().paused);
+        pause_for(0).unwrap();
+        assert!(!is_paused());
+        let _ = std::fs::remove_dir_all(state);
     }
 }

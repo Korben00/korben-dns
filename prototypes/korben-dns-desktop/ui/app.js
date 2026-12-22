@@ -30,18 +30,64 @@ const dictionary={
  startupSection:['Startup','Démarrage'],
  repairSystemDNS:['Use KORBEN DNS for this computer','Utiliser KORBEN DNS pour cet ordinateur'],
  otherDnsWarning:['This computer is currently using another DNS server. Reapply KORBEN DNS below, or check your VPN.','Cet ordinateur utilise actuellement un autre serveur DNS. Réappliquez KORBEN DNS ci-dessous ou vérifiez votre VPN.'],
+ vpnChainedInfo:['{vpn} manages system DNS and forwards your queries through KORBEN DNS.','{vpn} gère le DNS système et relaie bien vos requêtes vers KORBEN DNS.'],
+ netbirdTip:['NetBird writes /etc/resolv.conf directly. To chain it with KORBEN DNS after activation: netbird down && cp /run/NetworkManager/resolv.conf /etc/resolv.conf && netbird up','NetBird écrit directement /etc/resolv.conf. Pour qu’il relaie vers KORBEN DNS après activation : netbird down && cp /run/NetworkManager/resolv.conf /etc/resolv.conf && netbird up'],
  activityTestTitle:['Test connection','Tester la connexion'],
  activityTestIntro:['Check the local resolver and system DNS route for any domain.','Vérifiez le moteur local et le chemin de résolution système pour le domaine de votre choix.'],
  activityTestPlaceholder:['Domain to test (e.g. korben.info)','Domaine à tester (ex. korben.info)'],
  activityTestButton:['Test','Tester'],
  activityTestDetails:['Test details','Détails du test'],
- activityTestAddresses:['Addresses','Adresses']
+ activityTestAddresses:['Addresses','Adresses'],
+ activityFlushRetry:['Flush cache & retry','Vider le cache et réessayer'],
+ activityCacheFlushed:['Cache cleared for {domain}.','Cache vidé pour {domain}.'],
+ activityFilterAll:['All','Tout'],
+ activityFilterBlocked:['Blocked','Bloqués'],
+ activityFilterFailed:['Failed','Échecs'],
+ activityRowBlock:['Block','Bloquer'],
+ activityRowAllow:['Always allow','Toujours autoriser'],
+ activityRowCache:['↻ Cache','↻ Cache'],
+ activityRowTest:['Test','Tester'],
+ activityViaCname:['via CNAME','via CNAME'],
+ dnssecAllow15:['Allow without DNSSEC (15 min)','Autoriser sans DNSSEC (15 min)'],
+ dnssecAllow60:['Allow without DNSSEC (1 h)','Autoriser sans DNSSEC (1 h)'],
+ dnssecConfirmTitle:['Temporarily disable DNSSEC validation?','Désactiver temporairement DNSSEC ?'],
+ dnssecConfirmBody:['DNSSEC protects against forged answers. This exception for {domain} will expire automatically after {min} minutes and is never saved across restarts.','DNSSEC protège contre les réponses falsifiées. Cette exception pour {domain} expirera automatiquement après {min} minutes et n’est jamais enregistrée au redémarrage.'],
+ dnssecConfirmAction:['Allow temporarily','Autoriser temporairement'],
+ dnssecActiveTitle:['Temporary DNSSEC exceptions','Exceptions DNSSEC actives'],
+ dnssecRevoke:['Revoke','Révoquer'],
+ dnssecLeft:['{min} min left','{min} min restantes'],
+ rebindingTitle:['Anti-rebinding exceptions','Exceptions anti-rebinding'],
+ rebindingHelp:['By default, KORBEN DNS blocks public domains returning private local IP addresses (192.168.x.x, 10.x.x.x). Add trusted domains (Plex, NAS, VPN) allowed to return private IPs. Bare extensions (.com, .fr) are refused.','Par défaut, KORBEN DNS bloque les domaines publics renvoyant une adresse IP locale (192.168.x.x, 10.x.x.x). Ajoutez ici les domaines de confiance (Plex, NAS, VPN) autorisés à répondre en IP privée. Les extensions entières (.com, .fr) sont refusées.'],
+ rebindingPlaceholder:['e.g. plex.direct or nas.example.org','ex. plex.direct ou nas.mon-domaine.fr'],
+ rebindingEmpty:['No anti-rebinding exception configured.','Aucune exception anti-rebinding configurée.'],
+ forwardingTitle:['Domain forwarding (conditional)','Redirection par domaine (transfert conditionnel)'],
+ forwardingHelp:['Send a specific domain (router, NAS, company intranet) to a chosen local or VPN DNS server. Bound to the network where it was created; never falls back to public DNS.','Envoyez un domaine précis (box, NAS, intranet d’entreprise) vers un serveur DNS local ou VPN. Lié au réseau d’origine ; sans repli public.'],
+ forwardingWarn:['Forwarded domains go to the chosen DNS server and are not validated with DNSSEC.','Les domaines redirigés partent vers le serveur indiqué et ne sont plus validés par DNSSEC.'],
+ forwardingDomainPlaceholder:['Domain (e.g. intra.example.org or lan)','Domaine (ex. intra.boite.fr ou lan)'],
+ forwardingServersPlaceholder:['DNS server IP (e.g. 192.168.1.1)','IP du serveur DNS (ex. 192.168.1.1)'],
+ forwardingActiveNet:['Active on this network','Actif sur ce réseau'],
+ forwardingOtherNet:['Standby (other network)','En veille (autre réseau)'],
+ forwardingAnyNet:['All networks','Tous les réseaux'],
+ forwardingEmpty:['No domain forwarding configured.','Aucune redirection par domaine configurée.'],
+ forwardingInvalid:['Enter a valid domain and one or more non-loopback IP addresses.','Indiquez un domaine valide et une ou plusieurs adresses IP (hors loopback).'],
+ updatesSection:['Updates','Mises à jour'],
+ updatesCheckNow:['Check now','Vérifier maintenant'],
+ updatesChecking:['Checking…','Vérification…'],
+ updatesUpToDate:['KORBEN DNS is up to date ({version}).','KORBEN DNS est à jour ({version}).'],
+ updatesAvailable:['New version {version} available','Nouvelle version {version} disponible'],
+ updatesVerified:['Signature verified','Signature vérifiée'],
+ updatesDownload:['Open dns.korben.info ↗','Ouvrir dns.korben.info ↗'],
+ updatesAuto:['Check automatically at launch','Vérifier automatiquement au lancement'],
+ updatesAutoHelp:['Off by default. Fetches only a signed file on dns.korben.info, with no identifier or telemetry. The server sees your IP address.','Désactivé par défaut. Consulte uniquement un fichier signé sur dns.korben.info, sans identifiant ni télémétrie. Le serveur voit votre adresse IP.'],
+ updatesFailed:['Could not verify updates right now.','Impossible de vérifier les mises à jour pour le moment.']
 };
 const PATREON_URL='https://www.patreon.com/Korben';
 const KORBEN_SITE_URL='https://korben.info';
 Object.assign(dictionary,filterStrings,relayStrings,fallbackStrings,homeStrings);
 let filterDecision=null,filterTestName='',filterException='',filterBlockRule='';
-let activityTestDomain='korben.info',activityTestResult=null;
+let activityTestDomain='korben.info',activityTestResult=null,activityFilter='all';
+let rebindingInput='',forwardDomain='',forwardServers='',forwardError='';
+let updateInfo=null,updateChecking=false,updateError='',autoUpdateTriggered=false;
 let lang=globalThis.navigator?.language?.startsWith('fr')?'fr':'en',page='home',snapshot={},pending=null,busy=false,filter='',testResult=null,error='',pollError='';
 let polling=false,slowPoll=false,snapshotEpoch=0,lastMarkup='',lastPage='';
 const $=s=>document.querySelector(s), t=k=>dictionary[k]?.[lang==='fr'?1:0]??k;
@@ -191,6 +237,8 @@ document.addEventListener('submit',e=>{
  if(e.target.id==='relay-form'){e.preventDefault();saveRelay();}
  if(e.target.id==='fallback-custom-form'){e.preventDefault();saveCustomFallback();}
  if(e.target.id==='activity-test-form'){e.preventDefault();runActivityTest();}
+ if(e.target.id==='forward-form'){e.preventDefault();addForwardZone();}
+ if(e.target.id==='rebinding-form'){e.preventDefault();addRebindingDomain();}
 });
 function addFilterList(){
  if(!snapshot.installed){toast(t('enableFirst'));return;}
@@ -212,34 +260,83 @@ const button=(id,label,cls='')=>`<button id="${id}" class="${cls}" ${busy?'disab
 const toggle=(id,checked,label,disabled=false)=>`<button id="${id}" class="switch" role="switch" aria-label="${esc(label)}" aria-checked="${checked}" ${(busy||disabled)?'disabled':''}></button>`;
 const row=(title,description,control)=>`<div class="row"><div class="details"><strong>${esc(title)}</strong>${description?`<p>${esc(description)}</p>`:''}</div>${control}</div>`;
 const section=(title,body)=>`<section class="section"><h3>${esc(title)}</h3><div class="card">${body}</div></section>`;
-function home(){return renderHome({snapshot,pending,busy,editable:canConfigure(),slowPoll,pollError,error,testResult,lang,t,esc,toggle});}
+function home(){return renderHome({snapshot,pending,busy,editable:canConfigure(),slowPoll,pollError,error,testResult,updateInfo,lang,t,esc,toggle});}
 function general(){
- const routeNeedsRepair=running()&&canConfigure()&&prefs().manage_system_dns!==false&&snapshot.status?.network_dns_yielded!==true&&snapshot.network?.route?.local_default===false;
+ const route=snapshot.network?.route;
+ const vpnChained=running()&&route?.local_default===false&&route?.system_reaches_app===true;
+ const vpnName=route?.netbird_override?'NetBird':route?.tailscale_override?'Tailscale':route?.wireguard_override?'WireGuard':'VPN';
+ const routeNeedsRepair=running()&&canConfigure()&&prefs().manage_system_dns!==false&&snapshot.status?.network_dns_yielded!==true&&route?.local_default===false&&!vpnChained;
  const copyRow=(label,address)=>`<div class="row"><div class="details"><strong>${esc(label)}</strong><code>${esc(address)}</code></div><button class="subtle" data-copy="${esc(address)}">${esc(t('copy'))}</button></div>`;
- return section(t('connectionSection'),copyRow(t('localIPv4'),'127.0.0.1')+copyRow(t('localIPv6'),'::1')+(routeNeedsRepair?`<div class="content"><p class="notice warning">${esc(t('otherDnsWarning'))}</p><div><button id="repair-system-dns" class="primary" ${busy?'disabled':''}>${esc(t('repairSystemDNS'))}</button></div></div>`:''))+
+ return section(t('connectionSection'),copyRow(t('localIPv4'),'127.0.0.1')+copyRow(t('localIPv6'),'::1')+(vpnChained?`<div class="content"><p class="notice">${esc(t('vpnChainedInfo').replace('{vpn}',vpnName))}</p></div>`:routeNeedsRepair?`<div class="content"><p class="notice warning">${esc(t('otherDnsWarning'))}</p>${route?.netbird_override?`<p class="caption">${esc(t('netbirdTip'))}</p>`:''}<div><button id="repair-system-dns" class="primary" ${busy?'disabled':''}>${esc(t('repairSystemDNS'))}</button></div></div>`:''))+
   relaySettings()+fallbackSettings()+
   section(t('startupSection'),row(t('boot'),t('bootHelp'),toggle('boot',!!snapshot.autostart,t('boot'),typeof snapshot.autostart!=='boolean'||!!pending))+row(t('loginWindow'),t('loginWindowHelp'),toggle('login-window',snapshot.window_at_login===true,t('loginWindow'),typeof snapshot.window_at_login!=='boolean'||!!pending))+row(t('startupDNS'),t('startupDNSHelp'),toggle('startup-dns',snapshot.startup_dns!==false,t('startupDNS'),typeof snapshot.startup_dns!=='boolean'||!!pending)))+
   section(t('share'),row(t('share'),t('lanHelp'),toggle('share',prefs().share_lan,t('share'),!canConfigure()))+(prefs().share_lan&&running()&&canConfigure()?`<div class="content"><span class="caption">${esc(t('lanSetup'))}</span><code>${esc((snapshot.lan??[]).map(v=>v.address).join(' · ')||t('noLan'))}</code></div>`:''))+
   `<div class="notice"><strong>${esc(t('privacy'))}</strong><p>${esc(prefs().relay||relayLabel()?t('relayHelp'):fallbackLabel()?t('fallbackActiveHint').replace('{name}',fallbackLabel()):t('privacyHelp'))}</p></div>${snapshot.platform==='linux'?`<p class="caption">${esc(t('linuxTray'))}</p>`:''}`;
 }
-function domains(){return `<div class="toolbar"><span>${(prefs().zones??[]).length} ${esc(t('extension').toLowerCase())}(s)</span>${button('new-zone',t('newZone'),'primary')}</div><div class="card">${prefs().zones?.length?prefs().zones.map((z,i)=>`<details class="zone" data-suffix="${esc(z.suffix)}" open><summary>.${esc(z.suffix)} <span class="pill">${z.records.length}</span></summary>${z.records.map((r,j)=>`<div class="record"><span>${esc(r.host==='@'?z.suffix:r.host+'.'+z.suffix)}</span><code>${esc(r.ip)}</code><button data-remove-record="${i}:${j}" class="subtle" aria-label="${esc(t('remove'))}">×</button></div>`).join('')}<div class="actions"><button data-add-record="${i}">${esc(t('newRecord'))}</button><button data-remove-zone="${i}" class="danger">${esc(t('remove'))}</button></div></details>`).join(''):`<div class="empty"><strong>${esc(t('noneZones'))}</strong><p>${esc(t('noneZonesHint'))}</p>${button('new-zone-empty',t('newZone'),'primary')}</div>`}</div><p class="caption">${esc(t('privateNote'))}</p>`;}
+function validForwardDomain(value){
+ const d=String(value??'').trim().replace(/^\.+|\.+$/g,'').toLowerCase();
+ if(!d||d==='dns-personnel.test'||d.endsWith('.dns-personnel.test'))return false;
+ if(d.includes('.'))return validFilterDomain(d);
+ return validSuffix(d);
+}
+function parseForwardServers(text){
+ const parts=String(text??'').split(/[\s,;]+/).map(s=>s.trim()).filter(Boolean);
+ if(!parts.length||parts.length>4)return null;
+ const out=[];
+ for(const p of parts){
+  const ip=canonicalIP(p);
+  if(!ip||ip==='0.0.0.0'||ip==='::'||ip==='::1'||ip.startsWith('127.'))return null;
+  if(!out.includes(ip))out.push(ip);
+ }
+ return out.length?out:null;
+}
+function domains(){
+ const curNet=snapshot.current_network_id??null;
+ const forwards=prefs().forward_zones??[];
+ const rebindings=prefs().private_domains??[];
+ const validRebind=validFilterDomain(rebindingInput)&&!rebindings.includes(normalizeFilterDomain(rebindingInput));
+ const parsedServers=parseForwardServers(forwardServers);
+ const validFwd=validForwardDomain(forwardDomain)&&!!parsedServers;
+ const zonesBlock=`<div class="toolbar"><span>${(prefs().zones??[]).length} ${esc(t('extension').toLowerCase())}(s)</span>${button('new-zone',t('newZone'),'primary')}</div><div class="card">${prefs().zones?.length?prefs().zones.map((z,i)=>`<details class="zone" data-suffix="${esc(z.suffix)}" open><summary>.${esc(z.suffix)} <span class="pill">${z.records.length}</span></summary>${z.records.map((r,j)=>`<div class="record"><span>${esc(r.host==='@'?z.suffix:r.host+'.'+z.suffix)}</span><code>${esc(r.ip)}</code><button data-remove-record="${i}:${j}" class="subtle" aria-label="${esc(t('remove'))}">×</button></div>`).join('')}<div class="actions"><button data-add-record="${i}">${esc(t('newRecord'))}</button><button data-remove-zone="${i}" class="danger">${esc(t('remove'))}</button></div></details>`).join(''):`<div class="empty"><strong>${esc(t('noneZones'))}</strong><p>${esc(t('noneZonesHint'))}</p>${button('new-zone-empty',t('newZone'),'primary')}</div>`}</div><p class="caption">${esc(t('privateNote'))}</p>`;
+ const forwardBlock=section(t('forwardingTitle'),`<div class="content"><p class="caption">${esc(t('forwardingHelp'))}</p><form id="forward-form" class="inline-form"><input id="forward-domain" value="${esc(forwardDomain)}" placeholder="${esc(t('forwardingDomainPlaceholder'))}" maxlength="220" autocomplete="off" spellcheck="false"><input id="forward-servers" value="${esc(forwardServers)}" placeholder="${esc(t('forwardingServersPlaceholder'))}" maxlength="180" autocomplete="off" spellcheck="false"><button id="forward-add" class="primary" type="submit" ${busy||!canConfigure()||!validFwd?'disabled':''}>${esc(t('add'))}</button></form>${forwardError?`<p class="error">${esc(forwardError)}</p>`:(forwardDomain||forwardServers)&&!validFwd?`<p class="caption">${esc(t('forwardingInvalid'))}</p>`:''}</div>${forwards.length?forwards.map((f,i)=>{const activeNet=!f.network_id||(curNet&&f.network_id===curNet);const netLabel=!f.network_id?t('forwardingAnyNet'):activeNet?t('forwardingActiveNet'):t('forwardingOtherNet');return `<div class="row"><div class="details"><div><code>${esc(f.domain)}</code> → <code>${esc((f.servers??[]).join(', '))}</code></div><span class="act-badge ${activeNet?'good':''}">${esc(netLabel)}</span></div><button class="danger" data-remove-forward="${i}" ${busy?'disabled':''}>${esc(t('remove'))}</button></div>`;}).join(''):`<div class="content"><p class="caption">${esc(t('forwardingEmpty'))}</p></div>`}<div class="content"><p class="caption">⚠ ${esc(t('forwardingWarn'))}</p></div>`);
+ const rebindingBlock=section(t('rebindingTitle'),`<div class="content"><p class="caption">${esc(t('rebindingHelp'))}</p><form id="rebinding-form" class="inline-form"><input id="rebinding-domain" value="${esc(rebindingInput)}" placeholder="${esc(t('rebindingPlaceholder'))}" maxlength="220" autocomplete="off" spellcheck="false"><button id="rebinding-add" class="primary" type="submit" ${busy||!canConfigure()||!validRebind?'disabled':''}>${esc(t('allow'))}</button></form></div>${rebindings.length?rebindings.map((d,i)=>`<div class="row"><code>${esc(d)}</code><button class="danger" data-remove-rebinding="${i}" ${busy?'disabled':''}>${esc(t('remove'))}</button></div>`).join(''):`<div class="content"><p class="caption">${esc(t('rebindingEmpty'))}</p></div>`}`);
+ return zonesBlock+forwardBlock+rebindingBlock;
+}
 function activity(){
- const rows=(snapshot.activity??[]).filter(v=>v.domain.toLowerCase().includes(filter.toLowerCase())).reverse();
+ const allRows=snapshot.activity??[];
+ const blockedCount=allRows.filter(v=>!!v.blocked_by).length;
+ const failedCount=allRows.filter(v=>!v.blocked_by&&v.result&&v.result!=='NOERROR').length;
+ const rows=allRows.filter(v=>{
+  if(filter&&!v.domain.toLowerCase().includes(filter.toLowerCase())&&!(v.blocked_alias??'').toLowerCase().includes(filter.toLowerCase()))return false;
+  if(activityFilter==='blocked')return !!v.blocked_by;
+  if(activityFilter==='failed')return !v.blocked_by&&v.result&&v.result!=='NOERROR';
+  return true;
+ });
  const canTest=powerConfirmed(snapshot,true)&&!busy&&!pending&&!slowPoll&&!pollError&&!activityTestResult?.pending&&validFilterDomain(activityTestDomain);
+ const dnssecList=snapshot.status?.dnssec_exceptions??snapshot.dnssec_exceptions??[];
+ const nowS=Math.floor(Date.now()/1000);
+ const dnssecBanner=dnssecList.length?section(t('dnssecActiveTitle'),dnssecList.map(item=>{const mins=Math.max(1,Math.ceil((item.expires_at-nowS)/60));return `<div class="row"><div class="details"><code>${esc(item.domain)}</code><p>${esc(t('dnssecLeft').replace('{min}',String(mins)))}</p></div><button class="danger xs" data-dnssec-remove="${esc(item.domain)}" ${busy?'disabled':''}>${esc(t('dnssecRevoke'))}</button></div>`;}).join('')):'';
+ const testServfail=activityTestResult&&!activityTestResult.pending&&activityTestResult.rcode===2&&validFilterDomain(activityTestResult.domain??activityTestDomain);
  const testCard=section(t('activityTestTitle'),`<div class="content"><p class="caption">${esc(t('activityTestIntro'))}</p>
-  <form class="inline-form" id="activity-test-form"><input id="activity-test-domain" type="text" value="${esc(activityTestDomain)}" placeholder="${esc(t('activityTestPlaceholder'))}" maxlength="253" autocomplete="off" spellcheck="false" ${busy?'disabled':''}><button id="activity-test-run" class="primary" type="submit" ${canTest?'':'disabled'}>${esc(t('activityTestButton'))}</button></form>
-  ${activityTestResult?`<p class="result ${activityTestResult.ok===false?'bad':activityTestResult.ok?'good':''}" role="status">${esc(activityTestResult.text)}</p>${activityTestResult.addresses?.length?`<p class="caption">${esc(t('activityTestAddresses'))} : <code>${esc(activityTestResult.addresses.join(', '))}</code></p>`:''}${activityTestResult.raw?`<details><summary class="caption">${esc(t('activityTestDetails'))}</summary><pre class="caption">${esc(activityTestResult.raw)}</pre></details>`:''}`:''}
+  <form class="inline-form" id="activity-test-form"><input id="activity-test-domain" type="text" value="${esc(activityTestDomain)}" placeholder="${esc(t('activityTestPlaceholder'))}" maxlength="253" autocomplete="off" spellcheck="false" ${busy?'disabled':''}><button id="activity-test-run" class="primary" type="submit" ${canTest?'':'disabled'}>${esc(t('activityTestButton'))}</button><button id="activity-test-flush" type="button" ${canTest?'':'disabled'}>${esc(t('activityFlushRetry'))}</button></form>
+  ${activityTestResult?`<p class="result ${activityTestResult.ok===false?'bad':activityTestResult.ok?'good':''}" role="status">${esc(activityTestResult.text)}</p>${testServfail?`<div class="inline-actions"><button class="danger xs" data-dnssec-add="${esc(activityTestResult.domain??activityTestDomain)}:900" ${busy?'disabled':''}>${esc(t('dnssecAllow15'))}</button><button class="danger xs" data-dnssec-add="${esc(activityTestResult.domain??activityTestDomain)}:3600" ${busy?'disabled':''}>${esc(t('dnssecAllow60'))}</button></div>`:''}${activityTestResult.addresses?.length?`<p class="caption">${esc(t('activityTestAddresses'))} : <code>${esc(activityTestResult.addresses.join(', '))}</code></p>`:''}${activityTestResult.raw?`<details><summary class="caption">${esc(t('activityTestDetails'))}</summary><pre class="caption">${esc(activityTestResult.raw)}</pre></details>`:''}`:''}
  </div>`);
- return testCard+section(t('recording'),row(t('recording'),t('recordingHint'),toggle('recording',prefs().activity_until>Date.now()/1000,t('recording'),!snapshot.installed)))+`<div class="toolbar"><input id="filter" type="search" placeholder="${esc(t('filter'))}" aria-label="${esc(t('filter'))}" value="${esc(filter)}">${button('clear',t('clear'),'subtle')}</div><div class="card scroll">${rows.length?`<table class="activity-table"><thead><tr><th>${esc(t('time'))}</th><th>${esc(t('domain'))}</th><th>${esc(t('answer'))}</th><th>${esc(t('elapsed'))}</th></tr></thead><tbody>${rows.map(v=>`<tr><td>${esc(new Date(v.at*1000).toLocaleTimeString(lang,{hour:'2-digit',minute:'2-digit',second:'2-digit'}))}</td><td class="domain">${esc(v.domain)}<br><small class="muted">${esc(v.kind)} · ${esc(t(v.source==='recursive'?'recursive':'cache'))}</small></td><td>${v.blocked_by?`<button data-filter-allow="${esc(v.domain)}" title="${esc(t('blockedBy')+' '+v.blocked_by)}">${esc(t('unblock'))}</button>`:esc(v.result)}</td><td>${Number.isFinite(v.duration_ms)?esc(v.duration_ms.toFixed(v.duration_ms<1?2:0))+' ms':'—'}</td></tr>`).join('')}</tbody></table>`:`<div class="empty"><strong>${esc(t('activityEmpty'))}</strong><p>${esc(t('activityEmptyHint'))}</p></div>`}</div>`;
+ return testCard+dnssecBanner+section(t('recording'),row(t('recording'),t('recordingHint'),toggle('recording',prefs().activity_until>Date.now()/1000,t('recording'),!snapshot.installed)))+`<div class="toolbar"><input id="filter" type="search" placeholder="${esc(t('filter'))}" aria-label="${esc(t('filter'))}" value="${esc(filter)}"><div class="inline-actions"><button class="xs ${activityFilter==='all'?'active-seg':''}" data-activity-filter="all">${esc(t('activityFilterAll'))} (${allRows.length})</button><button class="xs ${activityFilter==='blocked'?'active-seg':''}" data-activity-filter="blocked">${esc(t('activityFilterBlocked'))} (${blockedCount})</button><button class="xs ${activityFilter==='failed'?'active-seg':''}" data-activity-filter="failed">${esc(t('activityFilterFailed'))} (${failedCount})</button>${button('clear',t('clear'),'subtle')}</div></div><div class="card scroll">${rows.length?`<table class="activity-table"><thead><tr><th>${esc(t('time'))}</th><th>${esc(t('domain'))}</th><th>${esc(t('answer'))}</th><th>${esc(t('elapsed'))}</th></tr></thead><tbody>${rows.map(v=>{const target=v.blocked_alias||v.domain;const badge=v.blocked_by?`<span class="act-badge warning">${esc(v.blocked_by)}</span>`:v.result==='SERVFAIL'?`<span class="act-badge bad">SERVFAIL</span>`:v.result==='NOERROR'?`<span class="act-badge good">NOERROR</span>`:`<span class="act-badge">${esc(v.result)}</span>`;return `<tr><td>${esc(new Date(v.at*1000).toLocaleTimeString(lang,{hour:'2-digit',minute:'2-digit',second:'2-digit'}))}</td><td class="domain">${esc(v.domain)}<br><small class="muted">${esc(v.kind)} · ${esc(t(v.source==='recursive'?'recursive':'cache'))}</small>${v.blocked_alias?`<br><span class="act-badge warning">↳ ${esc(t('activityViaCname'))} <code>${esc(v.blocked_alias)}</code></span>`:''}<div class="act-actions">${v.blocked_by?`<button class="xs" data-filter-allow="${esc(target)}">${esc(t(v.blocked_alias?'unblockAlias':'unblock'))}</button>`:`<button class="xs" data-act-block="${esc(v.domain)}">${esc(t('activityRowBlock'))}</button><button class="xs" data-filter-allow="${esc(v.domain)}">${esc(t('activityRowAllow'))}</button>`}${v.result==='SERVFAIL'?`<button class="danger xs" data-dnssec-add="${esc(v.domain)}:900">${esc(t('dnssecAllow15'))}</button>`:''}<button class="xs" data-act-flush="${esc(v.domain)}">${esc(t('activityRowCache'))}</button><button class="subtle xs" data-act-test="${esc(v.domain)}">${esc(t('activityRowTest'))}</button><button class="subtle xs" data-copy="${esc(v.domain)}">${esc(t('copy'))}</button></div></td><td>${badge}</td><td>${Number.isFinite(v.duration_ms)?esc(v.duration_ms.toFixed(v.duration_ms<1?2:0))+' ms':'—'}</td></tr>`;}).join('')}</tbody></table>`:`<div class="empty"><strong>${esc(t('activityEmpty'))}</strong><p>${esc(t('activityEmptyHint'))}</p></div>`}</div>`;
 }
 let lastExportDenied=false;
 function help(){
  const {status,installed}=snapshot;
+ const healthy=running()&&status?.health?.state==='healthy';
  const currentFailure=installed&&!slowPoll&&!pollError&&['error','unavailable'].includes(status?.phase)&&status.message;
- const detail=error||currentFailure||status?.last_refresh_error||snapshot.previous_error?.message;
+ const detail=error||currentFailure||status?.last_refresh_error||(!healthy?snapshot.previous_error?.message:null);
  const root=slowPoll||pollError?'unverified':running()&&status?.root_in_use?'verified':running()?(relayLabel()?'relayRoot':'remoteRoot'):'waiting';
- return section('KORBEN DNS',row(t('version'),'','<span class="version">'+esc(snapshot.app_version||'—')+'</span>')+
-  row(t('service'),'',`<span class="pill">${esc(t(installed?'installed':'notInstalled'))}</span>`)+row(t('root'),'',`<span class="pill">${esc(t(root))}</span>`))+
+ const notes=updateInfo?(lang==='fr'?updateInfo.notes_fr:updateInfo.notes_en)??[]:[];
+ const updateBody=row(t('version'),'',`<div class="inline-actions"><span class="version">${esc(snapshot.app_version||'—')}</span><button id="check-updates" class="xs" ${updateChecking?'disabled':''}>${esc(t(updateChecking?'updatesChecking':'updatesCheckNow'))}</button></div>`)+
+  (updateInfo?.available?`<div class="content"><div class="update-box"><div class="inline-actions"><strong>${esc(t('updatesAvailable').replace('{version}',updateInfo.latest_version))}</strong><span class="act-badge good">✓ ${esc(t('updatesVerified'))}</span></div>${notes.length?`<ul class="update-notes">${notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul>`:''}<div><button class="primary xs" data-open-support="download">${esc(t('updatesDownload'))}</button></div></div></div>`:updateInfo?`<div class="content"><p class="caption">${esc(t('updatesUpToDate').replace('{version}',updateInfo.current_version))}</p></div>`:'')+
+  (updateError?`<div class="content"><p class="error">${esc(updateError)}</p></div>`:'')+
+  row(t('updatesAuto'),t('updatesAutoHelp'),toggle('auto-updates',snapshot.auto_check_updates===true,t('updatesAuto'),typeof snapshot.auto_check_updates!=='boolean'));
+ return section(t('updatesSection'),updateBody)+
+  section('KORBEN DNS',row(t('service'),'',`<span class="pill">${esc(t(installed?'installed':'notInstalled'))}</span>`)+row(t('root'),'',`<span class="pill">${esc(t(root))}</span>`))+
   section(t('export'),`<div class="content"><p class="caption">${esc(t('exportHelp'))}</p><div>${button('export',t('export'))}</div>
    ${snapshot.startup_diagnostics?.last_engine_failure?.code==='local_port_53_in_use'?`<p>${esc(t('lastPortBusy'))}</p>`:''}
    ${lastExportDenied?`<p role="status">${esc(t('deniedProbes'))}</p>`:''}</div>`)+
@@ -287,9 +384,13 @@ function render(){
 }
 function acceptSnapshot(value){
  if(typeof value?.status?.running!=='boolean'||typeof value.status.phase!=='string'||typeof value.installed!=='boolean')throw Error(t('unavailable'));
- const {language,platform,app_version,autostart,startup_dns,window_at_login}=snapshot;
- snapshot={language,platform,app_version,autostart,startup_dns,window_at_login,...value};
+ const {language,platform,app_version,autostart,startup_dns,window_at_login,auto_check_updates}=snapshot;
+ snapshot={language,platform,app_version,autostart,startup_dns,window_at_login,auto_check_updates,...value};
  lang=snapshot.language==='fr'?'fr':'en';
+ if(snapshot.auto_check_updates===true&&!autoUpdateTriggered){
+  autoUpdateTriggered=true;
+  void checkUpdates(true);
+ }
  pollError='';slowPoll=false;
  if(!verifiedPreferences())filterDecision=null;
  if(testResult?.at&&(Date.now()<testResult.at||Date.now()-testResult.at>150000))testResult=null;
@@ -335,6 +436,7 @@ async function action(name,args={},localError=false){
   if(name==='autostart')snapshot.autostart=result;
   if(name==='set_startup_dns')snapshot.startup_dns=result;
   if(name==='set_window_at_login')snapshot.window_at_login=result;
+  if(name==='set_auto_check_updates')snapshot.auto_check_updates=result;
   return result;
  }catch(reason){
   if(localError)throw reason;
@@ -396,26 +498,70 @@ async function runTest(){
  }finally{clearTimeout(timeout);}
  render();
 }
-async function runActivityTest(){
+async function runActivityTest(flushFirst=false){
  const target=normalizeFilterDomain(activityTestDomain);
  if(!validFilterDomain(target)||!powerConfirmed(snapshot,true)||busy||pending||slowPoll||pollError||activityTestResult?.pending)return;
- const request={pending:true,text:`${target} · ${t('checkingConnection')}`};
+ const request={pending:true,text:`${target} · ${t('checkingConnection')}`,domain:target};
  activityTestResult=request;render();
  const timeout=setTimeout(()=>{
   if(activityTestResult!==request)return;
-  activityTestResult={ok:false,text:t('testTimeout')};render();
+  activityTestResult={ok:false,text:t('testTimeout'),domain:target};render();
  },12000);
  try{
+  if(flushFirst)await invoke('flush_domain',{domain:target});
   const reply=await invoke('connection_test',{domain:target});
   if(activityTestResult!==request)return;
   const time=new Date().toLocaleTimeString(lang,{hour:'2-digit',minute:'2-digit',second:'2-digit'});
   const report=connectionReport(reply,t,lang);
-  activityTestResult={...report,text:`${time} · ${report.text}`,addresses:reply?.local?.addresses??[],raw:JSON.stringify(reply,null,2)};
+  activityTestResult={...report,domain:target,rcode:reply?.local?.rcode,text:`${time} · ${report.text}`,addresses:reply?.local?.addresses??[],raw:JSON.stringify(reply,null,2)};
  }catch(reason){
   if(activityTestResult!==request)return;
-  activityTestResult={text:localizeError(reason,lang)||t('failed'),ok:false};
+  activityTestResult={text:localizeError(reason,lang)||t('failed'),ok:false,domain:target};
  }finally{clearTimeout(timeout);}
  render();
+}
+async function checkUpdates(silent=false){
+ if(updateChecking)return;
+ updateChecking=true;if(!silent)updateError='';render();
+ try{
+  updateInfo=await invoke('check_updates');
+  updateError='';
+ }catch(reason){
+  if(!silent)updateError=t('updatesFailed');
+ }finally{
+  updateChecking=false;render();
+ }
+}
+async function addRebindingDomain(){
+ const d=normalizeFilterDomain(rebindingInput);
+ if(!canConfigure()||!validFilterDomain(d))return;
+ const v=structuredClone(prefs());
+ v.private_domains=[...(v.private_domains??[])];
+ if(v.private_domains.includes(d))return;
+ v.private_domains.push(d);
+ if(await savePrefs(v)){rebindingInput='';render();}
+}
+async function addForwardZone(){
+ const domain=String(forwardDomain??'').trim().replace(/^\.+|\.+$/g,'').toLowerCase();
+ const servers=parseForwardServers(forwardServers);
+ if(!canConfigure()||!validForwardDomain(domain)||!servers)return;
+ forwardError='';
+ const v=structuredClone(prefs());
+ v.forward_zones=[...(v.forward_zones??[])].filter(f=>f.domain!==domain);
+ const entry={domain,servers};
+ if(snapshot.current_network_id)entry.network_id=snapshot.current_network_id;
+ v.forward_zones.push(entry);
+ try{
+  await savePrefs(v,true);
+  forwardDomain='';forwardServers='';
+ }catch(reason){forwardError=localizeError(reason,lang);}
+ render();
+}
+function confirmDnssecException(domain,seconds){
+ const mins=Math.round(seconds/60);
+ modal(t('dnssecConfirmTitle'),`<p class="caption">${esc(t('dnssecConfirmBody').replace('{domain}',domain).replace('{min}',String(mins)))}</p>`,t('dnssecConfirmAction'),async()=>{
+  await action('add_dnssec_exception',{domain,seconds},true);
+ });
 }
 function navigate(next){page=next;error='';render();invoke('resize',{settings:next!=='home'}).catch(()=>{});}
 function exitChoice(quitAfter){
@@ -470,8 +616,21 @@ document.addEventListener('input',e=>{
  if(e.target.id==='fallback-port')editFallbackField('port',e.target.value);
  if(e.target.id==='activity-test-domain'){
   activityTestDomain=e.target.value;
-  const btn=$('#activity-test-run');
-  if(btn)btn.disabled=!powerConfirmed(snapshot,true)||busy||pending||slowPoll||pollError||!!activityTestResult?.pending||!validFilterDomain(activityTestDomain);
+  const disabled=!powerConfirmed(snapshot,true)||busy||pending||slowPoll||pollError||!!activityTestResult?.pending||!validFilterDomain(activityTestDomain);
+  const btn=$('#activity-test-run');if(btn)btn.disabled=disabled;
+  const fbtn=$('#activity-test-flush');if(fbtn)fbtn.disabled=disabled;
+ }
+ if(e.target.id==='rebinding-domain'){
+  rebindingInput=e.target.value;
+  const btn=$('#rebinding-add');
+  if(btn)btn.disabled=busy||!canConfigure()||!validFilterDomain(rebindingInput)||(prefs().private_domains??[]).includes(normalizeFilterDomain(rebindingInput));
+ }
+ if(e.target.id==='forward-domain'||e.target.id==='forward-servers'){
+  if(e.target.id==='forward-domain')forwardDomain=e.target.value;
+  else forwardServers=e.target.value;
+  forwardError='';
+  const btn=$('#forward-add');
+  if(btn)btn.disabled=busy||!canConfigure()||!validForwardDomain(forwardDomain)||!parseForwardServers(forwardServers);
  }
 });
 document.addEventListener('input',e=>{if(e.target.id==='filter'){filter=e.target.value;render();}if(e.target.id==='filter-block-rule'){filterBlockRule=e.target.value;updateBlockForm();}if(e.target.id==='filter-exception'){filterException=e.target.value;$('#filter-allow').disabled=!canConfigure()||!validFilterDomain(filterException)||filterSettings().allow.includes(normalizeFilterDomain(filterException));}if(e.target.id==='filter-check-name'){filterTestName=e.target.value;filterDecision=null;document.getElementById('filter-decision')?.remove();$('#filter-check').disabled=!canConfigure()||!validFilterDomain(filterTestName);}});
@@ -479,6 +638,16 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
  if(b.dataset.openSupport!==undefined){try{await invoke('open_support_url',{target:b.dataset.openSupport});}catch(reason){toast(localizeError(reason,lang));}return;}
  if(b.dataset.copy!==undefined&&b.id!=='copy-local'){try{await invoke('copy',{value:b.dataset.copy});toast(t('copied'));}catch(reason){toast(localizeError(reason,lang));}return;}
  if(b.dataset.filterAllow!==undefined){await allowFilterDomain(b.dataset.filterAllow);return;}
+ if(b.dataset.filterPause!==undefined){await action('pause_filters',{seconds:Number(b.dataset.filterPause)});return;}
+ if(b.dataset.filterSubdomains!==undefined){await editFilters(f=>{const s=f.sources[Number(b.dataset.filterSubdomains)];s.include_subdomains=!s.include_subdomains;});return;}
+ if(b.dataset.activityFilter!==undefined){activityFilter=b.dataset.activityFilter;render();return;}
+ if(b.dataset.actBlock!==undefined){const d=normalizeFilterDomain(b.dataset.actBlock);if(validFilterDomain(d)){await editFilters(f=>{const rule=`||${d}^`;if(!f.block.includes(rule)&&f.block.length<512){f.block.push(rule);f.enabled=true;}});}return;}
+ if(b.dataset.actFlush!==undefined){const d=b.dataset.actFlush;try{await invoke('flush_domain',{domain:d});toast(t('activityCacheFlushed').replace('{domain}',d));}catch(reason){toast(localizeError(reason,lang));}return;}
+ if(b.dataset.actTest!==undefined){activityTestDomain=b.dataset.actTest;render();await runActivityTest(false);return;}
+ if(b.dataset.dnssecAdd!==undefined){const [dom,sec]=b.dataset.dnssecAdd.split(':');confirmDnssecException(dom,Number(sec)||900);return;}
+ if(b.dataset.dnssecRemove!==undefined){await action('remove_dnssec_exception',{domain:b.dataset.dnssecRemove});return;}
+ if(b.dataset.removeRebinding!==undefined){const v=structuredClone(prefs());v.private_domains=[...(v.private_domains??[])];v.private_domains.splice(Number(b.dataset.removeRebinding),1);await savePrefs(v);return;}
+ if(b.dataset.removeForward!==undefined){const v=structuredClone(prefs());v.forward_zones=[...(v.forward_zones??[])];v.forward_zones.splice(Number(b.dataset.removeForward),1);await savePrefs(v);return;}
  if(b.dataset.filterRemove!==undefined){await editFilters(f=>f.sources.splice(Number(b.dataset.filterRemove),1));return;}
  if(b.dataset.filterToggle!==undefined){await editFilters(f=>{const s=f.sources[Number(b.dataset.filterToggle)];s.enabled=!s.enabled;});return;}
  if(b.id==='filter-block-add'){e.preventDefault();await addPersonalBlock();return;}
@@ -500,6 +669,9 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
  case'filter-allow':await allowFilterDomain(filterException);break;case'power':await setPower(!running());break;case'quit':await exitChoice(true);break;case'new-zone':case'new-zone-empty':newZone();break;
  case'copy-local':try{const address=b.dataset.copy||'127.0.0.1';await invoke('copy',{value:address});toast(t('copied'));}catch(reason){toast(localizeError(reason,lang));}break;
  case'share':case'manage':case'recording':{const v=structuredClone(prefs());if(b.id==='share')v.share_lan=!v.share_lan;if(b.id==='manage')v.manage_system_dns=!v.manage_system_dns;if(b.id==='recording')v.activity_until=v.activity_until>Date.now()/1000?0:Math.floor(Date.now()/1000)+299;await savePrefs(v);break;}
+ case'activity-test-flush':await runActivityTest(true);break;
+ case'check-updates':await checkUpdates(false);break;
+ case'auto-updates':await action('set_auto_check_updates',{enabled:snapshot.auto_check_updates!==true});break;
  case'boot':await action('autostart',{enabled:!snapshot.autostart});break;
  case'startup-dns':await action('set_startup_dns',{enabled:snapshot.startup_dns===false});break;
  case'login-window':await action('set_window_at_login',{enabled:snapshot.window_at_login!==true});break;

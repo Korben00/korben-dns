@@ -13,11 +13,10 @@
  #ifdef HAVE_X509_VERIFY_PARAM_SET1_HOST
  #include <openssl/x509v3.h>
  #endif
-@@ -79,6 +85,203 @@
- #define MAX_PORT_RETRY 10000
+@@ -80,6 +86,203 @@
  /** number of retries on outgoing UDP queries */
  #define OUTBOUND_UDP_RETRY 1
-+
+ 
 +#define RELAY_NONCE_SIZE 12
 +#define RELAY_TAG_SIZE 16
 +#define RELAY_REQUEST_HEADER (4 + RELAY_NONCE_SIZE)
@@ -214,9 +213,10 @@
 +{
 +	return w->relay_frame ? w->relay_frame_len : w->pkt_len;
 +}
- 
++
  /** initiate TCP transaction for serviced query */
  static void serviced_tcp_initiate(struct serviced_query* sq, sldns_buffer* buff);
+ /** with a fd available, randomize and send UDP */
 @@ -638,8 +841,8 @@
  	verbose(VERB_CLIENT, "outnet_tcp_take_query_setup: setup packet to write "
  		"len %d timeout %d msec",
@@ -228,11 +228,10 @@
  	pend->c->tcp_write_and_read = 1;
  	pend->c->tcp_write_byte_count = 0;
  	pend->c->tcp_is_reading = 0;
-@@ -670,6 +873,30 @@
- 	log_assert(w->addrlen > 0);
+@@ -671,6 +874,30 @@
  	pend->c->tcp_do_toggle_rw = 0;
  	pend->c->tcp_do_close = 0;
-+
+ 
 +	if(w->outnet->relay_port) {
 +		struct sockaddr_storage local;
 +		socklen_t local_len = 0;
@@ -256,9 +255,10 @@
 +		/* Keep the selected authority in w->addr and the reuse key. */
 +		goto connected;
 +	}
- 
++
  	/* Consistency check, if we have ssl_upstream but no sslctx, then
  	 * log an error and return failure.
+ 	 */
 @@ -790,6 +1017,7 @@
  			return 0;
  		}
@@ -315,18 +315,18 @@
  			log_addr(VERB_QUERY, 
  				"outnettcp: bad ID in reply, too short, from:",
  				&pend->reuse.addr, pend->reuse.addrlen);
-@@ -1417,6 +1654,10 @@
- 			 * gets a reply is assumed to not be waiting to be
+@@ -1418,6 +1655,10 @@
  			 * sent. */
  			if(w && (w->on_tcp_waiting_list || w->write_wait_queued))
-+				w = NULL;
+ 				w = NULL;
 +			if(w && outnet->relay_port && (!w->relay_frame ||
 +				memcmp(w->relay_frame+4, request_nonce,
 +					RELAY_NONCE_SIZE) != 0))
- 				w = NULL;
- 		}
- 	}
-@@ -1786,6 +2027,11 @@
++				w = NULL;
+ 			/* Make sure that the new reply we have is not the
+ 			 * same as the query that we are writing right now. */
+ 			if(w && pend->query && w->id == pend->query->id) {
+@@ -1795,6 +2036,11 @@
  		log_err("malloc failed");
  		return NULL;
  	}
@@ -338,7 +338,7 @@
  	comm_base_timept(base, &outnet->now_secs, &outnet->now_tv);
  	outnet->base = base;
  	outnet->num_tcp = num_tcp;
-@@ -1799,7 +2045,7 @@
+@@ -1808,7 +2054,7 @@
  	outnet->sslctx = sslctx;
  	outnet->tls_use_sni = tls_use_sni;
  #ifdef USE_DNSTAP
@@ -347,7 +347,7 @@
  #else
  	(void)dtenv;
  #endif
-@@ -1809,7 +2055,7 @@
+@@ -1818,7 +2064,7 @@
  	outnet->unwanted_action = unwanted_action;
  	outnet->unwanted_param = unwanted_param;
  	outnet->use_caps_for_id = use_caps_for_id;
@@ -356,7 +356,7 @@
  	outnet->tcp_mss = tcp_mss;
  	outnet->ip_dscp = dscp;
  	outnet->shared_ports = shared_ports;
-@@ -1963,6 +2209,8 @@
+@@ -1972,6 +2218,8 @@
  {
  	if(!outnet)
  		return;
@@ -365,7 +365,7 @@
  	outnet->want_to_quit = 1;
  	/* check every element, since we can be called on malloc error */
  	if(outnet->pending) {
-@@ -2328,6 +2576,9 @@
+@@ -2337,6 +2585,9 @@
  	struct timeval tv;
  	struct outside_network* outnet = pend->sq->outnet;
  
@@ -375,7 +375,7 @@
  	/* select id */
  	if(!select_id(outnet, pend, packet)) {
  		return 0;
-@@ -2385,7 +2636,10 @@
+@@ -2394,7 +2645,10 @@
  pending_udp_query(struct serviced_query* sq, struct sldns_buffer* packet,
  	int timeout, comm_point_callback_type* cb, void* cb_arg)
  {
@@ -387,7 +387,7 @@
  	if(!pend) return NULL;
  	pend->outnet = sq->outnet;
  	pend->sq = sq;
-@@ -2548,11 +2802,21 @@
+@@ -2557,11 +2811,21 @@
  	struct pending_tcp* pend = sq->outnet->tcp_free;
  	struct reuse_tcp* reuse = NULL;
  	struct waiting_tcp* w;
@@ -409,7 +409,7 @@
  	}
  
  	/* find out if a reused stream to the target exists */
-@@ -2579,7 +2843,7 @@
+@@ -2588,7 +2852,7 @@
  
  	/* allocate space to store query */
  	w = (struct waiting_tcp*)malloc(sizeof(struct waiting_tcp) 
@@ -418,7 +418,7 @@
  	if(!w) {
  		return NULL;
  	}
-@@ -2589,12 +2853,19 @@
+@@ -2598,12 +2862,19 @@
  	}
  	w->pkt = (uint8_t*)w + sizeof(struct waiting_tcp);
  	w->pkt_len = sldns_buffer_limit(packet);
@@ -438,7 +438,7 @@
  	w->on_tcp_waiting_list = 0;
  	w->next_waiting = NULL;
  	w->cb = callback;
-@@ -3006,9 +3277,11 @@
+@@ -3015,9 +3286,11 @@
  		edns.ext_rcode = 0;
  		edns.edns_version = EDNS_ADVERTISED_VERSION;
  		edns.opt_list_in = NULL;
@@ -451,7 +451,7 @@
  		edns.bits = 0;
  		if((sq->dnssec & EDNS_DO))
  			edns.bits = EDNS_DO;
-@@ -3791,7 +4064,10 @@
+@@ -3800,7 +4073,10 @@
  	struct sockaddr_storage* to_addr, socklen_t to_addrlen)
  {
  	struct comm_point* cp;
@@ -463,7 +463,7 @@
  	if(fd == -1) {
  		return NULL;
  	}
-@@ -3894,7 +4170,10 @@
+@@ -3903,7 +4179,10 @@
  	sldns_buffer* query, int timeout, int ssl, char* host)
  {
  	struct comm_point* cp;
@@ -475,7 +475,7 @@
  		outnet->ip_dscp, ssl);
  	if(fd == -1) {
  		return 0;
-@@ -3970,7 +4249,10 @@
+@@ -3979,7 +4258,10 @@
  {
  	/* cp calls cb with err=NETEVENT_DONE when transfer is done */
  	struct comm_point* cp;
@@ -487,7 +487,7 @@
  		outnet->ip_dscp, ssl);
  	if(fd == -1) {
  		return 0;
-@@ -4018,7 +4300,8 @@
+@@ -4027,7 +4309,8 @@
  {
  	size_t s;
  	if(!w) return 0;

@@ -36,6 +36,19 @@ pub enum Request {
     Shutdown,
     RefreshRoot,
     RefreshFilters,
+    PauseFilters {
+        seconds: u64,
+    },
+    FlushDomain {
+        domain: String,
+    },
+    AddDnssecException {
+        domain: String,
+        seconds: u64,
+    },
+    RemoveDnssecException {
+        domain: String,
+    },
     Reconnect,
     RepairSystemDns,
     CheckFilter {

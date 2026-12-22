@@ -4,7 +4,7 @@ Le code propre de cette distribution est proposé sous PolyForm
 Noncommercial 1.0.0. Les composants tiers gardent leurs licences. Les droits
 Apache-2.0 déjà accordés sur les copies antérieures restent valables.
 
-- Unbound 1.26.2 et ldns 1.9.2 : NLnet Labs, BSD ; sources et signatures officielles, clé de publication `231018690C4D903EF419146AA144323DEAACDF45`.
+- Unbound 1.26.3 et ldns 1.9.2 : NLnet Labs, BSD ; sources et signatures officielles, clé de publication `231018690C4D903EF419146AA144323DEAACDF45`.
 - OpenSSL 3.5.9 LTS : Apache-2.0 ; bibliothèque privée statique ciblant macOS 26.
 - libevent 2.1.13-stable : licences de son fichier LICENSE ; bibliothèque privée statique ciblant macOS 26.
 - nghttp2 1.70.0 : licence MIT ; bibliothèque HTTP/2 privée statique pour le DoH natif d’Unbound.

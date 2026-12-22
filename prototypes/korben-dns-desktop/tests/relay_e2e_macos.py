@@ -140,7 +140,9 @@ server:
                 verified[name] = answer
                 print(f"PASS: native cold DNSSEC query for {name}", flush=True)
             warm = exchange("127.0.0.1", dns_port, "example.com.", timeout=1)
-            assert warm == verified["example.com."], warm
+            # Unbound rotates the addresses of a cached RRset with each query ID.
+            same = lambda a: {**a, "records": sorted(a["records"])}
+            assert same(warm) == same(verified["example.com."]), (warm, verified["example.com."])
             stop(relay)
             try:
                 unavailable = exchange("127.0.0.1", dns_port, "example.net.", timeout=7)

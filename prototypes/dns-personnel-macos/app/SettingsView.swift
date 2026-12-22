@@ -164,6 +164,25 @@ struct DNSFiltersView: View {
         VStack(alignment: .leading, spacing: 20) {
             SettingsCard(L("Blocage DNS")) {
                 SettingsToggle(title: L("Activer les filtres"), detail: L("Les listes choisies bloquent des domaines pour ce Mac et les appareils qui utilisent son DNS."), isOn: Binding(get: { model.prefs.filtering.enabled }, set: { on in change { $0.enabled = on } })).disabled(!editable)
+                if model.prefs.filtering.enabled && model.active {
+                    Divider()
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(L("Pause temporaire")).font(.system(size: 13, weight: .medium))
+                            Text(model.filtersPausedMinutes > 0
+                                 ? L("Filtrage temporairement suspendu (%@ min restantes).", String(model.filtersPausedMinutes))
+                                 : L("Suspend le filtrage sans vider le cache DNS, puis réactive automatiquement."))
+                                .font(.system(size: 11)).foregroundStyle(model.filtersPausedMinutes > 0 ? KorbenBrand.orange : .secondary)
+                        }
+                        Spacer()
+                        Button(L("5 min")) { model.pauseFilters(seconds: 300) }.controlSize(.small).disabled(!editable)
+                        Button(L("15 min")) { model.pauseFilters(seconds: 900) }.controlSize(.small).disabled(!editable)
+                        Button(L("1 heure")) { model.pauseFilters(seconds: 3600) }.controlSize(.small).disabled(!editable)
+                        if model.filtersPausedMinutes > 0 {
+                            Button(L("Reprendre")) { model.pauseFilters(seconds: 0) }.buttonStyle(.borderedProminent).controlSize(.small).disabled(!editable)
+                        }
+                    }
+                }
                 SettingsNote(text: L("Le DNS ne retire pas les éléments d’une page et ne bloque pas toutes les publicités. Les domaines privés restent accessibles."))
             }
             SettingsCard(L("Mes blocages"), subtitle: L("Bloquez un domaine sans ajouter de liste. Vos blocages sont prioritaires sur les listes ; Toujours autoriser reste prioritaire.")) {
@@ -190,6 +209,16 @@ struct DNSFiltersView: View {
                         Text(source.url).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
                         if let info = model.filterInfo.sources.first(where: { $0.url == source.url }) {
                             Text(info.updated_at > 0 ? L("%@ règles · %@ ignorées · %@", String(info.rules), String(info.ignored), Date(timeIntervalSince1970: info.updated_at).formatted(.dateTime.day().month().hour().minute().locale(AppLanguage.locale))) : L("En attente du premier téléchargement")).font(.system(size: 11)).foregroundStyle(.secondary)
+                            if info.has_exact_only == true || source.include_subdomains {
+                                SettingsToggle(
+                                    title: L("Chaque domaine couvre aussi ses sous-domaines"),
+                                    detail: L("Désactivé par défaut pour éviter le surblocage sur les listes de domaines ou hosts."),
+                                    isOn: Binding(
+                                        get: { model.prefs.filtering.sources.first(where: { $0.url == source.url })?.include_subdomains ?? false },
+                                        set: { on in change { value in if let i = value.sources.firstIndex(where: { $0.url == source.url }) { value.sources[i].include_subdomains = on } } }
+                                    )
+                                ).disabled(!editable)
+                            }
                             if let error = info.error { SettingsNote(text: AppLanguage.serviceMessage(error) + (["FILTER_CACHE", "FILTER_TOTAL"].contains(error) ? "" : " " + L("La dernière copie valide est conservée.")), icon: "exclamationmark.triangle", color: .orange) }
                         }
                     }
@@ -223,10 +252,27 @@ struct DNSFiltersView: View {
                     Button(L("Vérifier")) { model.checkFilter(testDomain) }.disabled(!editable || !DNSFilterInput.validDomain(testDomain))
                 }
                 if let result = model.filterDecision {
-                    HStack {
-                        Label(result.blocked ? L("Bloqué par %@", result.reason == "user_block" ? L("Mes blocages") : result.source ?? "") : L("Autorisé par les règles locales"), systemImage: result.blocked ? "hand.raised.fill" : "checkmark.shield").font(.system(size: 12))
-                        Spacer()
-                        if result.blocked { Button(L("Débloquer")) { model.allowDomain(result.domain) }.disabled(!editable) }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            let sourceLabel = result.reason == "user_block" ? L("Mes blocages") : (result.source ?? "")
+                            let text: String = if result.blocked, let alias = result.alias {
+                                L("Bloqué par %@ via l’alias CNAME %@", sourceLabel, alias)
+                            } else if result.blocked {
+                                L("Bloqué par %@", sourceLabel)
+                            } else {
+                                L("Autorisé par les règles locales")
+                            }
+                            Label(text, systemImage: result.blocked ? "hand.raised.fill" : "checkmark.shield").font(.system(size: 12))
+                            Spacer()
+                            if result.blocked {
+                                Button(result.alias != nil ? L("Débloquer l’alias") : L("Débloquer")) {
+                                    model.allowDomain(result.alias ?? result.domain)
+                                }.disabled(!editable)
+                            }
+                        }
+                        if result.paused == true {
+                            SettingsNote(text: L("Filtrage temporairement suspendu (%@ min restantes).", String(max(1, model.filtersPausedMinutes))), icon: "pause.circle", color: .orange)
+                        }
                     }
                 }
                 if !model.active { SettingsNote(text: L("Le moteur DNS est en pause. Ce résultat décrit uniquement les règles chargées.")) }
@@ -367,6 +413,12 @@ struct SettingsView: View {
     @LocalViewState private var deletingZone: String?
     @LocalViewState private var confirmingRepair = false
     @LocalViewState private var activityFilter = ""
+    @LocalViewState private var activityKind = "all"
+    @LocalViewState private var rebindingDomain = ""
+    @LocalViewState private var forwardDomain = ""
+    @LocalViewState private var forwardServers = ""
+    @LocalViewState private var forwardError: String?
+    @LocalViewState private var pendingDnssec: (domain: String, seconds: UInt64)?
     private var blue: Color { KorbenBrand.readableBlue(scheme) }
     private var editable: Bool { model.canEditPreferences && !model.busy }
     private var serviceState: String {
@@ -377,8 +429,17 @@ struct SettingsView: View {
         return model.requestedOn ? L("Service indisponible") : L("Service en pause")
     }
     private var rows: [ActivityRow] {
-        model.activity.reversed().filter { activityFilter.isEmpty || $0.domain.localizedCaseInsensitiveContains(activityFilter) }
-            .enumerated().map { ActivityRow(id: $0.offset, resolution: $0.element) }
+        model.activity.filter { item in
+            let matchesText = activityFilter.isEmpty
+                || item.domain.localizedCaseInsensitiveContains(activityFilter)
+                || (item.blocked_alias?.localizedCaseInsensitiveContains(activityFilter) ?? false)
+            guard matchesText else { return false }
+            switch activityKind {
+            case "blocked": return item.blocked_by != nil
+            case "failed": return item.blocked_by == nil && item.result != "NOERROR"
+            default: return true
+            }
+        }.enumerated().map { ActivityRow(id: $0.offset, resolution: $0.element) }
     }
     var body: some View {
         HStack(spacing: 0) {
@@ -414,6 +475,22 @@ struct SettingsView: View {
             .confirmationDialog(L("Désinstaller le service DNS ?"), isPresented: $model.confirmingRemoval, titleVisibility: .visible) {
                 Button(L("Désinstaller"), role: .destructive) { model.remove() }
             } message: { Text(L("Les réglages DNS du réseau seront restaurés avant l’arrêt et la suppression du service.")) }
+            .confirmationDialog(
+                L("Désactiver temporairement DNSSEC ?"),
+                isPresented: Binding(get: { pendingDnssec != nil }, set: { if !$0 { pendingDnssec = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button(L("Autoriser temporairement"), role: .destructive) {
+                    if let target = pendingDnssec {
+                        model.addDnssecException(target.domain, seconds: target.seconds)
+                    }
+                    pendingDnssec = nil
+                }
+            } message: {
+                if let target = pendingDnssec {
+                    Text(L("DNSSEC protège contre les réponses falsifiées. Cette exception pour %@ expirera automatiquement après %@ minutes et n’est jamais enregistrée au redémarrage.", target.domain, String(target.seconds / 60)))
+                }
+            }
     }
 
     private var sidebar: some View {
@@ -694,9 +771,78 @@ struct SettingsView: View {
                 }
             }
             ForEach(model.prefs.zones, id: \.suffix) { zone in zoneCard(zone) }
+            SettingsCard(L("Redirection par domaine (transfert conditionnel)"), subtitle: L("Envoyez un domaine précis (box, NAS, intranet d’entreprise) vers un serveur DNS local ou VPN. Lié au réseau d’origine ; sans repli public.")) {
+                HStack(spacing: 8) {
+                    TextField(L("Domaine (ex. intra.boite.fr ou lan)"), text: $forwardDomain).textFieldStyle(.roundedBorder)
+                    TextField(L("IP du serveur DNS (ex. 192.168.1.1)"), text: $forwardServers).textFieldStyle(.roundedBorder).frame(maxWidth: 190)
+                    Button(L("Ajouter")) { addForwardZone() }.buttonStyle(.borderedProminent).disabled(!editable || forwardDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || forwardServers.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let err = forwardError { Text(err).font(.caption).foregroundStyle(.red) }
+                if model.prefs.forward_zones.isEmpty {
+                    Text(L("Aucune redirection par domaine configurée.")).font(.system(size: 12)).foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(model.prefs.forward_zones.enumerated()), id: \.offset) { index, fwd in
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(fwd.domain) → \(fwd.servers.joined(separator: ", "))").font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                                let isActive = fwd.network_id == nil || (model.currentNetworkID != nil && fwd.network_id == model.currentNetworkID)
+                                Text(fwd.network_id == nil ? L("Tous les réseaux") : (isActive ? L("Actif sur ce réseau") : L("En veille (autre réseau)")))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(isActive ? Color.green : Color.secondary)
+                            }
+                            Spacer()
+                            Button(L("Supprimer"), role: .destructive) {
+                                var p = model.prefs; p.forward_zones.remove(at: index); model.save(p)
+                            }.disabled(!editable)
+                        }
+                    }
+                }
+                SettingsNote(text: L("Les domaines redirigés partent vers le serveur indiqué et ne sont plus validés par DNSSEC."), icon: "exclamationmark.triangle", color: .orange)
+            }
+            SettingsCard(L("Exceptions anti-rebinding"), subtitle: L("Par défaut, KORBEN DNS bloque les domaines publics renvoyant une adresse IP locale (192.168.x.x, 10.x.x.x). Ajoutez ici les domaines de confiance (Plex, NAS, VPN) autorisés à répondre en IP privée. Les extensions entières (.com, .fr) sont refusées.")) {
+                HStack(spacing: 8) {
+                    TextField(L("ex. plex.direct ou nas.mon-domaine.fr"), text: $rebindingDomain).textFieldStyle(.roundedBorder)
+                    Button(L("Autoriser")) { addRebindingDomain() }.buttonStyle(.borderedProminent).disabled(!editable || !DNSFilterInput.validDomain(rebindingDomain))
+                }
+                if model.prefs.private_domains.isEmpty {
+                    Text(L("Aucune exception anti-rebinding configurée.")).font(.system(size: 12)).foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.prefs.private_domains, id: \.self) { domain in
+                        Divider()
+                        HStack {
+                            Text(domain).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                            Spacer()
+                            Button(L("Retirer")) {
+                                var p = model.prefs; p.private_domains.removeAll { $0 == domain }; model.save(p)
+                            }.disabled(!editable)
+                        }
+                    }
+                }
+            }
             SettingsNote(text: L("Les noms privés restent locaux et ne sont pas transmis au DNS public. Pour les utiliser sur d’autres appareils, activez le partage dans Général."), icon: "house")
             SettingsNote(text: L("Une règle DNS ne crée pas de certificat HTTPS pour votre service."), icon: "lock")
         }
+    }
+    private func addRebindingDomain() {
+        let d = DNSFilterInput.domain(rebindingDomain)
+        guard DNSFilterInput.validDomain(d), !model.prefs.private_domains.contains(d) else { return }
+        var p = model.prefs; p.private_domains.append(d)
+        let draft = rebindingDomain
+        model.save(p, failure: { model.error = $0 }, completion: { ok in if ok && rebindingDomain == draft { rebindingDomain = "" } })
+    }
+    private func addForwardZone() {
+        let dom = forwardDomain.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        let servers = forwardServers.split { $0.isWhitespace || $0 == "," || $0 == ";" }.map(String.init).filter { !$0.isEmpty }
+        guard !dom.isEmpty, !servers.isEmpty else { return }
+        forwardError = nil
+        var p = model.prefs
+        p.forward_zones.removeAll { $0.domain == dom }
+        p.forward_zones.append(ForwardZone(domain: dom, servers: servers, network_id: model.currentNetworkID))
+        let dDraft = forwardDomain, sDraft = forwardServers
+        model.save(p, failure: { forwardError = $0 }, completion: { ok in
+            if ok && forwardDomain == dDraft && forwardServers == sDraft { forwardDomain = ""; forwardServers = "" }
+        })
     }
 
     private func zoneCard(_ zone: PrivateZone) -> some View {
@@ -739,6 +885,7 @@ struct SettingsView: View {
                 HStack(spacing: 10) {
                     TextField(L("Domaine à tester"), text: $model.testName).textFieldStyle(.roundedBorder).onSubmit { if model.active && !model.busy { model.test() } }
                     Button(L("Tester")) { model.test() }.buttonStyle(.borderedProminent).disabled(!model.active || model.busy || model.refreshError != nil || model.testName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(L("Vider le cache et réessayer")) { model.flushDomain(model.testName, thenTest: true) }.disabled(!model.active || model.busy || model.refreshError != nil || model.testName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if model.connectionTestRunning {
                     HStack(spacing: 8) { ProgressView().controlSize(.small); Text(L("Vérification en cours…")).font(.caption) }
@@ -754,9 +901,30 @@ struct SettingsView: View {
                     Divider()
                     SettingsValueRow(title: L("Réponse pour %@", check.domain), value: check.outcome.engineDescription)
                     SettingsValueRow(title: L("DNS du Mac lors du test"), value: check.systemDescription)
+                    if check.outcome.rcode == "SERVFAIL" && model.active {
+                        HStack(spacing: 8) {
+                            Button(L("Autoriser sans DNSSEC (15 min)"), role: .destructive) { pendingDnssec = (check.domain, 900) }.controlSize(.small).disabled(model.busy)
+                            Button(L("Autoriser sans DNSSEC (1 h)"), role: .destructive) { pendingDnssec = (check.domain, 3600) }.controlSize(.small).disabled(model.busy)
+                        }
+                    }
                 }
                 if let result = model.testResult {
                     DisclosureGroup(L("Détails du test")) { Text(result).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(.top, 8) }
+                }
+            }
+            if !model.dnssecExceptions.isEmpty {
+                SettingsCard(L("Exceptions DNSSEC actives")) {
+                    ForEach(model.dnssecExceptions, id: \.domain) { item in
+                        let mins = max(1, Int((Double(item.expires_at) - Date().timeIntervalSince1970 + 59) / 60))
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.domain).font(.system(size: 12, design: .monospaced))
+                                Text(L("%@ min restantes", String(mins))).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(L("Révoquer"), role: .destructive) { model.removeDnssecException(item.domain) }.controlSize(.small).disabled(model.busy)
+                        }
+                    }
                 }
             }
             SettingsCard(L("Réponses récentes")) {
@@ -769,7 +937,15 @@ struct SettingsView: View {
                         Text(model.logging ? L("Ouvrez un site pour voir les réponses apparaître.") : L("Activez l’observation pour vérifier les domaines résolus.")).font(.system(size: 12)).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity).padding(.vertical, 22)
                 } else {
-                    TextField(L("Filtrer les domaines"), text: $activityFilter).textFieldStyle(.roundedBorder)
+                    HStack(spacing: 8) {
+                        TextField(L("Filtrer les domaines"), text: $activityFilter).textFieldStyle(.roundedBorder)
+                        Picker("", selection: $activityKind) {
+                            Text(L("Tout")).tag("all")
+                            Text(L("Bloqués")).tag("blocked")
+                            Text(L("Échecs")).tag("failed")
+                        }.pickerStyle(.segmented).frame(width: 220)
+                        Button(L("Effacer")) { model.clearActivity() }.disabled(model.busy)
+                    }
                     activityTable
                 }
                 SettingsNote(text: L("L’arrêt ou l’expiration de l’observation efface la liste. Les contrôles de l’app peuvent aussi apparaître."))
@@ -777,17 +953,47 @@ struct SettingsView: View {
         }
     }
     private var activityTable: some View {
-        Table(rows) {
-            TableColumn(L("Domaine")) { row in Text(row.resolution.domain).lineLimit(1).truncationMode(.middle).help(row.resolution.domain) }.width(min: 140, ideal: 210)
-            TableColumn(L("Type")) { row in Text(row.resolution.kind) }.width(42)
-            TableColumn(L("Réponse")) { row in
-                if let source = row.resolution.blocked_by {
-                    Button(L("Débloquer")) { model.allowDomain(row.resolution.domain) }.help(L("Bloqué par %@", source)).disabled(!editable)
-                } else { Text(row.resolution.result) }
-            }.width(80)
-            TableColumn(L("Durée")) { row in Text(row.resolution.duration_ms.map { $0 < 1 ? "< 1 ms" : String(format: "%.1f ms", $0) } ?? "—").help(row.resolution.performance) }.width(66)
-            TableColumn(L("Heure")) { row in Text(Date(timeIntervalSince1970: row.resolution.at), style: .time) }.width(66)
-        }.font(.system(size: 11)).frame(height: min(260, max(110, CGFloat(rows.count) * 28 + 30)))
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(rows) { row in
+                    let res = row.resolution
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(Date(timeIntervalSince1970: res.at), style: .time).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                            Text(res.domain).font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                            Text(res.kind).font(.system(size: 10)).foregroundStyle(.secondary)
+                            Spacer()
+                            if let source = res.blocked_by {
+                                Text(source).font(.system(size: 10, weight: .semibold)).foregroundStyle(KorbenBrand.orange)
+                            } else {
+                                Text(res.result).font(.system(size: 10, weight: .semibold)).foregroundStyle(res.result == "NOERROR" ? Color.green : Color.red)
+                            }
+                            Text(res.duration_ms.map { $0 < 1 ? "< 1 ms" : String(format: "%.1f ms", $0) } ?? "—").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                        }
+                        if let alias = res.blocked_alias {
+                            Text(L("↳ bloqué via CNAME %@", alias)).font(.system(size: 11, design: .monospaced)).foregroundStyle(KorbenBrand.orange)
+                        }
+                        HStack(spacing: 6) {
+                            if res.blocked_by != nil {
+                                Button(res.blocked_alias != nil ? L("Débloquer l’alias") : L("Débloquer")) {
+                                    model.allowDomain(res.blocked_alias ?? res.domain)
+                                }.controlSize(.mini).disabled(!editable)
+                            } else {
+                                Button(L("Bloquer")) { model.blockDomain(res.domain) }.controlSize(.mini).disabled(!editable)
+                                Button(L("Toujours autoriser")) { model.allowDomain(res.domain) }.controlSize(.mini).disabled(!editable)
+                            }
+                            if res.result == "SERVFAIL" && model.active {
+                                Button(L("Sans DNSSEC 15 min"), role: .destructive) { pendingDnssec = (res.domain, 900) }.controlSize(.mini).disabled(model.busy)
+                            }
+                            Button(L("Vider le cache")) { model.flushDomain(res.domain) }.controlSize(.mini).disabled(!model.active || model.busy)
+                            Button(L("Tester")) { model.testName = res.domain; model.test() }.controlSize(.mini).disabled(!model.active || model.busy)
+                            Button(L("Copier")) { model.copy(res.domain) }.controlSize(.mini)
+                        }
+                    }
+                    Divider()
+                }
+            }.padding(.vertical, 4)
+        }.frame(height: min(320, max(130, CGFloat(rows.count) * 66)))
     }
 
 
@@ -812,6 +1018,40 @@ struct SettingsView: View {
                     SettingsNote(text: L("Unbound récursif, sans résolveur intermédiaire."), icon: "shield")
                 }
                 if let warning = model.status?.last_refresh_error { SettingsNote(text: L("Actualisation de la racine : %@", AppLanguage.serviceMessage(warning)), icon: "exclamationmark.circle") }
+            }
+            SettingsCard(L("Mises à jour")) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L("Version installée : %@", Bridge.version)).font(.system(size: 13, weight: .medium))
+                        if let upd = model.updateInfo, !upd.available {
+                            Text(L("KORBEN DNS est à jour.")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    if model.updateChecking { ProgressView().controlSize(.small) }
+                    Button(L("Vérifier maintenant")) { model.checkUpdates() }.disabled(model.updateChecking)
+                }
+                if let upd = model.updateInfo, upd.available {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(L("Nouvelle version %@ disponible", upd.latest_version)).font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            Label(L("Signature vérifiée"), systemImage: "checkmark.seal.fill").font(.caption).foregroundStyle(.green)
+                        }
+                        let notes = AppLanguage.code == "fr" ? upd.notes_fr : upd.notes_en
+                        ForEach(notes, id: \.self) { note in
+                            Text("• \(note)").font(.caption)
+                        }
+                        Button(L("Ouvrir dns.korben.info ↗")) { NSWorkspace.shared.open(KorbenBrand.dnsSiteURL) }.buttonStyle(.borderedProminent).controlSize(.small)
+                    }.padding(10).background(KorbenBrand.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
+                if let err = model.updateError { Text(err).font(.caption).foregroundStyle(.red) }
+                Divider()
+                SettingsToggle(
+                    title: L("Vérifier automatiquement au lancement"),
+                    detail: L("Désactivé par défaut. Consulte uniquement un fichier signé sur dns.korben.info, sans identifiant ni télémétrie. Le serveur voit votre adresse IP."),
+                    isOn: Binding(get: { model.autoCheckUpdates }, set: { model.setAutoCheckUpdates($0) })
+                )
             }
             SettingsCard(L("Diagnostic"), subtitle: L("État du service, compteurs et sondes fixes. Le nom saisi pour le dernier test et les journaux sont exclus.")) {
                 Button(L("Exporter un diagnostic…"), systemImage: "square.and.arrow.up") { model.exportDiagnostic() }.disabled(model.busy)

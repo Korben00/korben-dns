@@ -417,13 +417,14 @@ pub fn doh_test(
     result
 }
 pub fn control(paths: &Paths, arguments: &[&str]) -> Result<String> {
-    // A complete RPZ can contain hundreds of thousands of records. Loading it
-    // on Windows (including x64 emulation) needs more than the command budget
-    // used by tiny status/set_option requests. Keep it below the 30 s guard.
-    let seconds = if cfg!(windows) && arguments.first() == Some(&"fast_reload") {
-        12
-    } else {
-        4
+    // A complete RPZ (e.g. AdGuard DNS, HaGeZi) can contain hundreds of
+    // thousands of records. Loading it on Linux or Windows (including x64
+    // emulation) can take 15-20 s of CPU; keep the command budget below the
+    // 45 s guard watchdog while avoiding premature SSL aborts during startup.
+    let seconds = match arguments.first().copied() {
+        Some("fast_reload") => 25,
+        Some("status" | "list_forwards" | "list_auth_zones") => 8,
+        _ => 6,
     };
     capture(
         Command::new(paths.control())
@@ -487,25 +488,9 @@ fn ipv6_upstream() -> bool {
             matches!(address.ip(), std::net::IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000)
         })
 }
+#[cfg(test)]
 fn forwards_match(listing: &str, expected: Option<&crate::encrypted_fallback::Upstream>) -> bool {
-    use std::collections::BTreeSet;
-    let lines: Vec<_> = listing.lines().filter(|line| !line.trim().is_empty()).collect();
-    let Some(upstream) = expected else {
-        return lines.is_empty();
-    };
-    let [line] = lines[..] else {
-        return false;
-    };
-    let fields: Vec<_> = line.split_whitespace().collect();
-    if fields.len() < 4 || fields[..3] != [".", "IN", "forward"] {
-        return false;
-    }
-    let listed: Option<BTreeSet<std::net::IpAddr>> = fields[3..]
-        .iter()
-        .map(|field| field.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()))
-        .collect();
-    let wanted: BTreeSet<_> = upstream.addresses.iter().map(|ip| ip.to_canonical()).collect();
-    listed == Some(wanted)
+    preferences::forwards_match_listing(listing, expected, &[])
 }
 
 fn target_forward_on_configure(
@@ -806,7 +791,10 @@ impl Engine {
                     continue;
                 }
                 let line = String::from_utf8_lossy(&bytes);
-                if line.contains(" query: ") || line.contains(" reply: ") {
+                if line.contains(" query: ")
+                    || line.contains(" reply: ")
+                    || line.contains(" rpz: applied ")
+                {
                     if deadline.load(Ordering::Relaxed) > now() {
                         activity::collect(&line);
                     }
@@ -875,7 +863,7 @@ impl Engine {
         persistent: bool,
         beat: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        let end = Instant::now() + Duration::from_secs(60);
+        let end = Instant::now() + Duration::from_secs(90);
         while Instant::now() < end {
             self.trace = Trace { attempts: self.trace.attempts + 1, ..Trace::default() };
             beat()?;
@@ -889,7 +877,24 @@ impl Engine {
             if self.trace.control(Step::ControlStatus, control(paths, &["status"])).is_some() {
                 beat()?;
                 let Some(forwards) = self.trace.control(Step::ListForwards, control(paths, &["list_forwards"])) else { continue };
-                if !forwards_match(&forwards, self.active_forward.as_ref()) {
+                let expected_zones: Vec<preferences::ForwardZone> = preferences::load(paths)
+                    .ok()
+                    .map(|prefs| {
+                        let net = preferences::current_network_id(
+                            self.lan.as_deref().unwrap_or_default(),
+                        );
+                        prefs
+                            .renderable_forward_zones(paths, net.as_deref())
+                            .into_iter()
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !preferences::forwards_match_listing(
+                    &forwards,
+                    self.active_forward.as_ref(),
+                    &expected_zones,
+                ) {
                     self.trace.step = Some(Step::UnexpectedForwarder);
                     return Err("Unexpected DNS forwarder configured".into());
                 }
@@ -979,6 +984,7 @@ impl Engine {
             self.active_forward.as_ref(),
         )?;
         control_retry(paths, &["fast_reload"], status)?;
+        reapply_runtime_overrides(paths);
         control_retry(paths, &["flush_zone", "."], status)?;
         let persistent = status.persistent;
         self.ready(paths, port, root.map(|value| value.meta.serial), persistent, &mut || {
@@ -1400,19 +1406,37 @@ fn write_status(paths: &Paths, status: &Status) -> Result<()> {
     crate::recovery::progress();
     Ok(())
 }
+fn reapply_runtime_overrides(paths: &Paths) {
+    if crate::filtering::is_paused() {
+        for zone in crate::filtering::PAUSE_RPZ_ZONES {
+            let _ = control(paths, &["rpz_disable", zone]);
+        }
+    }
+    for domain in crate::dnssec_exceptions::active_domains() {
+        let fqdn = format!("{domain}.");
+        let _ = control(paths, &["insecure_add", &fqdn]);
+    }
+}
 fn snapshot(paths: &Paths, status: &Status, inspector: &Inspector, engine: Option<&Engine>) -> Result<Value> {
-    let previous_error = read_bounded(&paths.state.join("last-error.json"), 65536)
-        .ok()
-        .and_then(|v| serde_json::from_slice::<Value>(&v).ok());
+    let healthy = status.running && status.health.state == "healthy";
+    let previous_error = if healthy {
+        None
+    } else {
+        read_bounded(&paths.state.join("last-error.json"), 65536)
+            .ok()
+            .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
+    };
     let network = inspector.view();
     let prefs = preferences::load(paths)?;
-    let mut lan = os::lan_from(&network);
+    let all_lan = os::lan_from(&network);
+    let current_network_id = preferences::current_network_id(&all_lan);
+    let mut lan = all_lan;
     if prefs.share_lan {
         let listening = engine.and_then(|child| child.lan.as_deref()).unwrap_or_default();
         lan.retain(|address| listening.contains(address));
     }
     Ok(
-        json!({"installed":true,"version":env!("CARGO_PKG_VERSION"),"status":status,"preferences":prefs,"activity":activity::list(),"filtering":crate::filtering::snapshot(),"lan":lan,"network":network,"owner_matches":true,"previous_error":previous_error,"relay_official_available":crate::relay::official_available(),"fallback_presets":crate::encrypted_fallback::presets()}),
+        json!({"installed":true,"version":env!("CARGO_PKG_VERSION"),"status":status,"preferences":prefs,"activity":activity::list(),"filtering":crate::filtering::snapshot(),"dnssec_exceptions":crate::dnssec_exceptions::list(),"lan":lan,"current_network_id":current_network_id,"network":network,"owner_matches":true,"previous_error":previous_error,"relay_official_available":crate::relay::official_available(),"fallback_presets":crate::encrypted_fallback::presets()}),
     )
 }
 pub fn run(
@@ -1495,7 +1519,18 @@ pub fn run(
                 engine.as_ref().and_then(|child| child.active_forward.as_ref()),
             )?;
             beat(paths, &mut status);
-            crate::filtering::reload(paths, previous_policy)?;
+            match crate::filtering::reload(paths, previous_policy) {
+                Ok(()) => {
+                    reapply_runtime_overrides(paths);
+                    status.last_refresh_error = None;
+                }
+                Err(error) => {
+                    // Never crash the service on a background filter reload
+                    // timeout; keep serving DNS with the last loaded policy.
+                    status.last_refresh_error = Some(error);
+                }
+            }
+            beat(paths, &mut status);
         }
         let ui_gone = persistent
             && (crate::ui_session::attached() && !crate::ui_session::alive()
@@ -1575,6 +1610,7 @@ pub fn run(
             beat(paths, &mut status);
             match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector, &mut startup_ipc) {
                 Ok(child) => {
+                    reapply_runtime_overrides(paths);
                     last_lan_check = Instant::now();
                     if child.active_forward.is_some() && !prefs.encrypted_fallback_always {
                         fallback_rt.engaged();
@@ -1618,6 +1654,7 @@ pub fn run(
             beat(paths, &mut status);
             match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector, &mut startup_ipc) {
                 Ok(child) => {
+                    reapply_runtime_overrides(paths);
                     last_lan_check = Instant::now();
                     if child.active_forward.is_some() && !prefs.encrypted_fallback_always {
                         fallback_rt.engaged();
@@ -1791,6 +1828,47 @@ pub fn run(
                         return Ok(json!({"controller_pid":std::process::id()}));
                     }
                     Request::RefreshFilters => crate::filtering::request_refresh(),
+                    Request::PauseFilters { seconds } => {
+                        let until = crate::filtering::pause_for(seconds)?;
+                        status.filters_paused_until = until;
+                        if engine.is_some() {
+                            let op = if until > 0 { "rpz_disable" } else { "rpz_enable" };
+                            for zone in crate::filtering::PAUSE_RPZ_ZONES {
+                                let _ = control(paths, &[op, zone]);
+                            }
+                        }
+                    }
+                    Request::FlushDomain { domain } => {
+                        let clean = crate::filtering::domain(&domain)
+                            .map_err(|_| "Nom de domaine invalide.")?;
+                        if engine.is_none() {
+                            return Err("Activez le DNS avant de vider le cache d’un domaine.".into());
+                        }
+                        let fqdn = format!("{clean}.");
+                        control(paths, &["flush_zone", &fqdn])?;
+                    }
+                    Request::AddDnssecException { domain, seconds } => {
+                        let entry = crate::dnssec_exceptions::add(&domain, seconds)?;
+                        if engine.is_some() {
+                            let fqdn = format!("{}.", entry.domain);
+                            if let Err(err) = control(paths, &["insecure_add", &fqdn]) {
+                                let _ = crate::dnssec_exceptions::remove(&entry.domain);
+                                return Err(err);
+                            }
+                            let _ = control(paths, &["flush_zone", &fqdn]);
+                        }
+                        status.dnssec_exceptions = crate::dnssec_exceptions::list();
+                    }
+                    Request::RemoveDnssecException { domain } => {
+                        let clean = crate::dnssec_exceptions::validate_domain(&domain)?;
+                        let _ = crate::dnssec_exceptions::remove(&clean)?;
+                        if engine.is_some() {
+                            let fqdn = format!("{clean}.");
+                            let _ = control(paths, &["insecure_remove", &fqdn]);
+                            let _ = control(paths, &["flush_zone", &fqdn]);
+                        }
+                        status.dnssec_exceptions = crate::dnssec_exceptions::list();
+                    }
                     Request::Reconnect => { if prefs.enabled && engine.is_some() { crate::recovery::request(); } }
                     Request::RepairSystemDns => {
                         if persistent && engine.is_some() && prefs.enabled && prefs.manage_system_dns {
@@ -2009,6 +2087,7 @@ pub fn run(
                                     )?;
                                     beat(paths, &mut status);
                                     crate::filtering::reload(paths, previous_policy)?;
+                                    reapply_runtime_overrides(paths);
                                     for zone in previous
                                         .zones
                                         .iter()
@@ -2021,6 +2100,28 @@ pub fn run(
                                             paths,
                                             &["flush_zone", &format!("{}.", zone.suffix)],
                                         )?;
+                                    }
+                                    for domain in previous
+                                        .private_domains
+                                        .iter()
+                                        .chain(value.private_domains.iter())
+                                        .filter(|d| {
+                                            !previous.private_domains.contains(d)
+                                                || !value.private_domains.contains(d)
+                                        })
+                                    {
+                                        let _ = control(paths, &["flush_zone", &format!("{domain}.")]);
+                                    }
+                                    for fwd in previous
+                                        .forward_zones
+                                        .iter()
+                                        .chain(value.forward_zones.iter())
+                                        .filter(|f| {
+                                            !previous.forward_zones.contains(f)
+                                                || !value.forward_zones.contains(f)
+                                        })
+                                    {
+                                        let _ = control(paths, &["flush_zone", &format!("{}.", fwd.domain)]);
                                     }
                                     let logging = value.logging();
                                     beat(paths, &mut status);
@@ -2363,6 +2464,9 @@ pub fn run(
             status.fallback_retry_after_seconds = fb_retry;
             let repair = (!switched_fallback && !status.network_dns_yielded && recursion_failed) || local_repair;
             status.health = recursive_health.view.clone();
+            if status.running && status.health.state == "healthy" && !repair {
+                let _ = fs::remove_file(paths.state.join("last-error.json"));
+            }
             if repair {
                 status.running = false;
                 status.phase = "recovering".into();
@@ -2374,6 +2478,7 @@ pub fn run(
                 beat(paths, &mut status);
                 match start_engine(paths, port, doh, current, persistent, &mut status, &mut inspector, &mut startup_ipc) {
                     Ok(child) => {
+                        reapply_runtime_overrides(paths);
                         last_lan_check = Instant::now();
                         recursive_health.engine_changed();
                         if child.active_forward.is_some() && !fresh_prefs.encrypted_fallback_always {
@@ -2398,6 +2503,20 @@ pub fn run(
             recursive_health.engine_changed();
         }
         activity::prune();
+        if engine.is_some() {
+            if crate::filtering::take_expired_pause() {
+                for zone in crate::filtering::PAUSE_RPZ_ZONES {
+                    let _ = control(paths, &["rpz_enable", zone]);
+                }
+            }
+            for expired in crate::dnssec_exceptions::take_expired() {
+                let fqdn = format!("{expired}.");
+                let _ = control(paths, &["insecure_remove", &fqdn]);
+                let _ = control(paths, &["flush_zone", &fqdn]);
+            }
+        }
+        status.filters_paused_until = crate::filtering::paused_until();
+        status.dnssec_exceptions = crate::dnssec_exceptions::list();
         // One publication per second is a sufficient heartbeat; rewriting a
         // file twelve times a second only wears storage and wakes indexers.
         if status.updated_at != time || serde_json::to_vec(&status).ok() != last_published {

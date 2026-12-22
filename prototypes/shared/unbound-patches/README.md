@@ -3,10 +3,10 @@
 ## Client policy correction
 
 `worker-rpz-client-info-all-types.patch` is a KORBEN DNS modification for the
-verified Unbound 1.26.2 source. It is not part of the upstream release. Unbound
+verified Unbound 1.26.3 source. It is not part of the upstream release. Unbound
 keeps its upstream copyright notices and BSD license.
 
-Unbound 1.26.2 creates client information for A, AAAA and ANY requests when RPZ
+Unbound 1.26.3 creates client information for A, AAAA and ANY requests when RPZ
 is enabled. Tagged RPZ rules therefore see no client tag while following a
 CNAME for other query types, including TXT and HTTPS. A blocked CNAME target
 can be returned for those types even though a direct request for that target
@@ -31,9 +31,9 @@ Source and patch hashes must be part of the build provenance and reuse key.
 
 | Input | SHA-256 |
 | --- | --- |
-| `unbound-1.26.2.tar.gz` | `d8ee7aa6bbb3ff1be7d9e57637d0d0ec2f18273a8efff1a0afe2c665858b96f7` |
-| Upstream `daemon/worker.c` | `dfae24317133d5c4544cf24842fd634135596ddfbcb9d32eabf2939235ca3a30` |
-| Patched `daemon/worker.c` | `526b39b45689d7313a5c182e010981f5577cc16e4c428ff27ad99647d0f4e5d6` |
+| `unbound-1.26.3.tar.gz` | `9a5d920d9bfbfda561a9e14fad286f3d76906d037c5a152c75c895539da5df04` |
+| Upstream `daemon/worker.c` | `6f028366d5144994dcc061a2178021551d971006acfa44e08eefa0d1350d34e7` |
+| Patched `daemon/worker.c` | `d88a536334c8d64e025a641bb3d657682e7e4e7031c3d7aadd7f48d81105b385` |
 
 Apply from the extracted source root with `patch -p1 --fuzz=0`. A changed input,
 failed hunk or unexpected output hash must stop the build. Updating Unbound
@@ -111,6 +111,6 @@ the variable) falls back to the standard Unbound path unchanged.
 
 | Input | SHA-256 |
 | --- | --- |
-| Upstream `services/listen_dnsport.c` | `9e868f863f82c8a23aac9a3a8fc46df6dfd92f6a6b343724d7f6f879167d3d72` |
-| Patched `services/listen_dnsport.c` | `5b4ddd107848d4d9f3ebc94bfbad8d287342a9f11d28ef0e93337cfe56bd9dcc` |
+| Upstream `services/listen_dnsport.c` | `15a3de7d9eb03fa3494bf134923a82922fec923b351620b19f3f9bf205d8b1f0` |
+| Patched `services/listen_dnsport.c` | `7735b247b0d6022934ebc96b822e54c70f83f9c8933eca68b65fa7f25566e4b4` |
 | `listen-inherited-fds-c.patch` | `152dbdcab44be0317e5758de979ef523e2746285c0d40cf88eeb858be13bff17` |

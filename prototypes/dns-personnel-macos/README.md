@@ -271,7 +271,7 @@ Les compteurs du diagnostic incluent les contrôles de santé ; ils ne prouvent 
 ## Ce qui fonctionne
 
 - Écoute sur boucle locale IPv4 et IPv6, UDP et TCP ; port 53 prévu avec autorisation macOS, port non privilégié pour les tests automatisés.
-- Unbound 1.26.2, sans `forward-zone` public ni proxy DNS tiers hors secours chiffré optionnel ; cache et validation locale `validator iterator`.
+- Unbound 1.26.3, sans `forward-zone` public ni proxy DNS tiers hors secours chiffré optionnel ; cache et validation locale `validator iterator`.
 - Installation à chemin fixe, protégée par les permissions macOS ; relance `launchd`, contrôle DNS périodique et garde surveillant les blocages. Quitter l’app arrête les composants ; une disparition forcée de l’interface est également détectée.
 - Récupération de la racine via HTTPS vers InterNIC avec adresse de bootstrap explicite, nom TLS vérifié et proxy désactivé. Aucun DNS récursif tiers pour cette récupération.
 - Vérification indépendante par ldns 1.9.2 : `-ZZ -k root.ds`, sans option de poursuite réseau `-S`. Les deux `Z` imposent à la fois ZONEMD et DNSSEC ; un seul `Z` aurait une sémantique plus permissive.

@@ -6,7 +6,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use tauri::{
-    menu::{Menu, MenuItem},
+    image::Image,
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager,
 };
@@ -14,12 +15,155 @@ use tauri_plugin_autostart::ManagerExt;
 static SESSION_OPENED: AtomicBool = AtomicBool::new(false);
 const PATREON_URL: &str = "https://www.patreon.com/Korben";
 const KORBEN_SITE_URL: &str = "https://korben.info";
+const DNS_SITE_URL: &str = "https://dns.korben.info/";
+const DNS_RELEASES_URL: &str = "https://dns.korben.info/versions/";
+
+const TRAY_ICON_ACTIVE: &[u8] = include_bytes!("../icons/tray-active.png");
+const TRAY_ICON_DOT: &[u8] = include_bytes!("../icons/tray-dot.png");
+const TRAY_ICON_WARNING: &[u8] = include_bytes!("../icons/tray-warning.png");
+const TRAY_ICON_OFF: &[u8] = include_bytes!("../icons/tray-off.png");
+const TRAY_ICON_ERROR: &[u8] = include_bytes!("../icons/tray-error.png");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayVisual {
+    Active,
+    Dot,
+    Warning,
+    Off,
+    Error,
+}
+
+struct TrayControls {
+    fr: bool,
+    status_item: MenuItem<tauri::Wry>,
+    enable_item: MenuItem<tauri::Wry>,
+    disable_item: MenuItem<tauri::Wry>,
+    pause_sub: Submenu<tauri::Wry>,
+    resume_filters_item: MenuItem<tauri::Wry>,
+    last_visual: std::sync::Mutex<Option<TrayVisual>>,
+}
+
+fn classify_tray(snapshot: &Value, fr: bool) -> (TrayVisual, String, bool, bool, u64) {
+    let installed = snapshot["installed"].as_bool().unwrap_or(false);
+    let status = &snapshot["status"];
+    let running = status["running"].as_bool().unwrap_or(false);
+    let phase = status["phase"].as_str().unwrap_or("");
+    let mode = status["resolution_mode"].as_str().unwrap_or("direct");
+    let yielded = status["network_dns_yielded"].as_bool().unwrap_or(false);
+    let fb_label = status["fallback_label"].as_str();
+    let health = status["health"]["state"].as_str().unwrap_or("");
+    let filters_enabled = snapshot["preferences"]["filtering"]["enabled"]
+        .as_bool()
+        .unwrap_or(false);
+    let now_s = korben_dns_core::now();
+    let paused_until = status["filters_paused_until"].as_u64().unwrap_or(0);
+    let paused_remaining = paused_until.saturating_sub(now_s);
+    let filters_paused = filters_enabled && paused_remaining > 0;
+
+    if !installed || (!running && matches!(phase, "paused" | "stopped" | "")) {
+        let label = if fr { "DNS désactivé" } else { "DNS disabled" }.to_owned();
+        return (TrayVisual::Off, label, false, filters_enabled, 0);
+    }
+    if matches!(phase, "error" | "unavailable")
+        || status["clock_wrong"].as_bool().unwrap_or(false)
+        || matches!(health, "degraded" | "recovering")
+    {
+        let label = if fr {
+            "Erreur DNS · Ouvrir pour vérifier"
+        } else {
+            "DNS error · Open to check"
+        }
+        .to_owned();
+        return (TrayVisual::Error, label, running, filters_enabled, 0);
+    }
+    if yielded || mode == "network" {
+        let label = if fr {
+            "DNS du réseau (temporaire)"
+        } else {
+            "Network DNS (temporary)"
+        }
+        .to_owned();
+        return (TrayVisual::Warning, label, true, filters_enabled, 0);
+    }
+    if filters_paused {
+        let mins = (paused_remaining + 59) / 60;
+        let label = if fr {
+            format!("Filtres en pause ({mins} min)")
+        } else {
+            format!("Filters paused ({mins} min)")
+        };
+        return (TrayVisual::Warning, label, true, true, mins);
+    }
+    if mode == "encrypted" {
+        let name = fb_label.unwrap_or("DoT");
+        let label = if fr {
+            format!("DNS actif · {name} (DoT)")
+        } else {
+            format!("DNS active · {name} (DoT)")
+        };
+        return (TrayVisual::Dot, label, true, filters_enabled, 0);
+    }
+    let label = if fr {
+        "DNS actif · Résolution directe"
+    } else {
+        "DNS active · Direct recursion"
+    }
+    .to_owned();
+    (TrayVisual::Active, label, true, filters_enabled, 0)
+}
+
+fn update_tray_from_snapshot(app: &tauri::AppHandle, snapshot: &Value) {
+    let Some(ctrl) = app.try_state::<TrayControls>() else {
+        return;
+    };
+    let (visual, label, running, filters_enabled, paused_mins) = classify_tray(snapshot, ctrl.fr);
+    let _ = ctrl.status_item.set_text(format!("● {label}"));
+    let _ = ctrl.enable_item.set_enabled(!running);
+    let _ = ctrl.disable_item.set_enabled(running);
+    let _ = ctrl
+        .pause_sub
+        .set_enabled(running && filters_enabled && paused_mins == 0);
+    let _ = ctrl
+        .resume_filters_item
+        .set_enabled(running && filters_enabled && paused_mins > 0);
+    let resume_text = if paused_mins > 0 {
+        if ctrl.fr {
+            format!("Reprendre les filtres ({paused_mins} min)")
+        } else {
+            format!("Resume filters ({paused_mins} min)")
+        }
+    } else if ctrl.fr {
+        "Reprendre les filtres".to_owned()
+    } else {
+        "Resume filters".to_owned()
+    };
+    let _ = ctrl.resume_filters_item.set_text(resume_text);
+    if let Some(tray) = app.tray_by_id("korben-dns") {
+        let _ = tray.set_tooltip(Some(format!("KORBEN DNS — {label}")));
+        let mut prev = ctrl.last_visual.lock().unwrap_or_else(|e| e.into_inner());
+        if *prev != Some(visual) {
+            let bytes = match visual {
+                TrayVisual::Active => TRAY_ICON_ACTIVE,
+                TrayVisual::Dot => TRAY_ICON_DOT,
+                TrayVisual::Warning => TRAY_ICON_WARNING,
+                TrayVisual::Off => TRAY_ICON_OFF,
+                TrayVisual::Error => TRAY_ICON_ERROR,
+            };
+            if let Ok(img) = Image::from_bytes(bytes) {
+                let _ = tray.set_icon(Some(img));
+                *prev = Some(visual);
+            }
+        }
+    }
+}
 
 #[tauri::command]
 fn open_support_url(target: Option<String>) -> Result<()> {
     let url = match target.as_deref() {
         None | Some("patreon") => PATREON_URL,
         Some("site") => KORBEN_SITE_URL,
+        Some("download") => DNS_SITE_URL,
+        Some("releases") => DNS_RELEASES_URL,
         _ => return Err("Unsupported link target".into()),
     };
     #[cfg(target_os = "windows")]
@@ -100,6 +244,36 @@ fn set_window_at_login(app: tauri::AppHandle, enabled: bool) -> Result<bool> {
         if enabled { b"true" } else { b"false" },
     )?;
     Ok(enabled)
+}
+fn auto_check_updates(app: &tauri::AppHandle) -> bool {
+    // Opt-in only (off by default): zero unrequested outbound connections.
+    let Ok(dir) = app.path().app_config_dir() else {
+        return false;
+    };
+    korben_dns_core::read_bounded(&dir.join("auto-check-updates.json"), 1024)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<bool>(&data).ok())
+        .unwrap_or(false)
+}
+#[tauri::command]
+fn set_auto_check_updates(app: tauri::AppHandle, enabled: bool) -> Result<bool> {
+    let _op = Operation::take()?;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    korben_dns_core::atomic_write(
+        &dir.join("auto-check-updates.json"),
+        if enabled { b"true" } else { b"false" },
+    )?;
+    Ok(enabled)
+}
+#[tauri::command]
+async fn check_updates(app: tauri::AppHandle) -> Result<Value> {
+    worker(move || {
+        let p = cache(&app)?;
+        let res = korben_dns_core::updates::check_now(&p, env!("CARGO_PKG_VERSION"))?;
+        serde_json::to_value(res).map_err(|e| e.to_string())
+    })
+    .await
 }
 /// Waits for a StatusNotifier host, the D-Bus service that displays tray icons
 /// on Linux desktops. GNOME has none without an extension, and at login the
@@ -234,6 +408,8 @@ fn with_app_settings(app: &tauri::AppHandle, mut snapshot: Value) -> Value {
     snapshot["autostart"] = json!(app.autolaunch().is_enabled().ok());
     snapshot["startup_dns"] = json!(startup_dns(app));
     snapshot["window_at_login"] = json!(window_at_login(app));
+    snapshot["auto_check_updates"] = json!(auto_check_updates(app));
+    update_tray_from_snapshot(app, &snapshot);
     snapshot
 }
 #[tauri::command]
@@ -275,6 +451,37 @@ async fn configure(preferences: preferences::Preferences) -> Result<Value> {
 #[tauri::command]
 async fn refresh_filters() -> Result<Value> {
     worker(|| service::call(&ipc::Request::RefreshFilters)).await
+}
+#[tauri::command]
+async fn pause_filters(app: tauri::AppHandle, seconds: u64) -> Result<Value> {
+    worker(move || {
+        let _op = Operation::take()?;
+        let view = service::call(&ipc::Request::PauseFilters { seconds })?;
+        Ok(with_app_settings(&app, view))
+    })
+    .await
+}
+#[tauri::command]
+async fn flush_domain(domain: String) -> Result<Value> {
+    worker(move || service::call(&ipc::Request::FlushDomain { domain })).await
+}
+#[tauri::command]
+async fn add_dnssec_exception(app: tauri::AppHandle, domain: String, seconds: u64) -> Result<Value> {
+    worker(move || {
+        let _op = Operation::take()?;
+        let view = service::call(&ipc::Request::AddDnssecException { domain, seconds })?;
+        Ok(with_app_settings(&app, view))
+    })
+    .await
+}
+#[tauri::command]
+async fn remove_dnssec_exception(app: tauri::AppHandle, domain: String) -> Result<Value> {
+    worker(move || {
+        let _op = Operation::take()?;
+        let view = service::call(&ipc::Request::RemoveDnssecException { domain })?;
+        Ok(with_app_settings(&app, view))
+    })
+    .await
 }
 #[tauri::command]
 async fn check_filter(domain: String) -> Result<Value> {
@@ -625,6 +832,10 @@ fn main() {
             power,
             configure,
             refresh_filters,
+            pause_filters,
+            flush_domain,
+            add_dnssec_exception,
+            remove_dnssec_exception,
             check_filter,
             connection_test,
             repair_system_dns,
@@ -637,6 +848,8 @@ fn main() {
             autostart,
             set_startup_dns,
             set_window_at_login,
+            set_auto_check_updates,
+            check_updates,
             export_diagnostics,
             hide,
             quit,
@@ -648,6 +861,18 @@ fn main() {
             #[cfg(not(target_os = "linux"))]
             let _ = resize(app.handle().clone(), false);
             let fr = os::french(&os::current_language());
+            let status_item = MenuItem::with_id(
+                app,
+                "status",
+                if fr {
+                    "● KORBEN DNS"
+                } else {
+                    "● KORBEN DNS"
+                },
+                false,
+                None::<&str>,
+            )?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
             let open = MenuItem::with_id(
                 app,
                 "open",
@@ -684,6 +909,39 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let pause_5 = MenuItem::with_id(app, "pause-5", "5 min", true, None::<&str>)?;
+            let pause_15 = MenuItem::with_id(app, "pause-15", "15 min", true, None::<&str>)?;
+            let pause_60 = MenuItem::with_id(
+                app,
+                "pause-60",
+                if fr { "1 heure" } else { "1 hour" },
+                true,
+                None::<&str>,
+            )?;
+            let pause_sub = Submenu::with_id_and_items(
+                app,
+                "pause-filters",
+                if fr {
+                    "Suspendre les filtres"
+                } else {
+                    "Pause filters"
+                },
+                false,
+                &[&pause_5, &pause_15, &pause_60],
+            )?;
+            let resume_filters_item = MenuItem::with_id(
+                app,
+                "resume-filters",
+                if fr {
+                    "Reprendre les filtres"
+                } else {
+                    "Resume filters"
+                },
+                false,
+                None::<&str>,
+            )?;
+            let sep3 = PredefinedMenuItem::separator(app)?;
             let exit = MenuItem::with_id(
                 app,
                 "quit",
@@ -695,12 +953,38 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
-            let menu = Menu::with_items(app, &[&open, &settings, &on, &off, &exit])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &status_item,
+                    &sep1,
+                    &open,
+                    &settings,
+                    &on,
+                    &off,
+                    &sep2,
+                    &pause_sub,
+                    &resume_filters_item,
+                    &sep3,
+                    &exit,
+                ],
+            )?;
+            app.manage(TrayControls {
+                fr,
+                status_item,
+                enable_item: on,
+                disable_item: off,
+                pause_sub,
+                resume_filters_item,
+                last_visual: std::sync::Mutex::new(None),
+            });
             let mut tray = TrayIconBuilder::with_id("korben-dns")
                 .menu(&menu)
                 .tooltip("KORBEN DNS")
                 .show_menu_on_left_click(false);
-            if let Some(icon) = app.default_window_icon() {
+            if let Ok(icon) = Image::from_bytes(TRAY_ICON_OFF) {
+                tray = tray.icon(icon);
+            } else if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
             let tray_result = tray
@@ -708,6 +992,18 @@ fn main() {
                     "open" => show(app, false),
                     "settings" => show(app, true),
                     "quit" => request_quit(app),
+                    "pause-5" | "pause-15" | "pause-60" | "resume-filters" => {
+                        let secs = match event.id.as_ref() {
+                            "pause-5" => 300,
+                            "pause-15" => 900,
+                            "pause-60" => 3600,
+                            _ => 0,
+                        };
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = pause_filters(handle, secs).await;
+                        });
+                    }
                     "on" | "off" => {
                         show(app, false);
                         let enabled = event.id.as_ref() == "on";
@@ -736,6 +1032,20 @@ fn main() {
                     }
                 })
                 .build(app);
+            // Keep the tray icon and menu state in sync even while the window stays hidden.
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    loop {
+                        if QUITTING.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let view = snapshot_sync(&handle);
+                        update_tray_from_snapshot(&handle, &view);
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                    }
+                });
+            }
             // A launch at login stays in the tray unless the user asked for the
             // window or no tray icon can be shown.
             if tray_result.is_err()

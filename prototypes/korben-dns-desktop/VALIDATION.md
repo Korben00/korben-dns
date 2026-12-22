@@ -1,5 +1,76 @@
 # KORBEN DNS — validation
 
+## Sortie multi-OS 0.8.34 — macOS build 52 (Apple Silicon & Intel), Windows x64 et Linux x86-64/ARM64
+
+Mise à jour de sécurité du moteur vers **Unbound 1.26.3** (NLnet Labs,
+9 décembre 2026, 11 avis de sécurité corrigés jusqu’à 1.26.2, archive vérifiée
+par signature PGP détachée avant épinglage), **10 nouvelles fonctionnalités**
+écrites de zéro sur macOS, Windows et Linux, et **3 correctifs issus de retours
+terrain** :
+
+- **Correctifs maison Unbound** : trois s’appliquent sans retouche. Dans le
+  transport du relais, un bloc sur 24 a été replacé à la main (l’amont ayant
+  ajouté au même endroit le correctif de la CVE-2026-134909). Sur les quatre
+  fichiers touchés, l’écart entre 1.26.2 corrigée et 1.26.3 corrigée est
+  identique à l’écart amont.
+- **10 nouveautés (macOS + Windows + Linux)** : pause temporaire des filtres
+  sans vidage de cache (`rpz_disable`/`rpz_enable` 5/15/60 min), vérification de
+  mise à jour signée Ed25519 opt-in (`latest.json` + `.sig`, désactivée par
+  défaut), vidage de cache par domaine (`flush_zone`), support `*.domaine` et
+  option sous-domaines par liste, exceptions anti-rebinding (`private-domain:`),
+  redirection conditionnelle par domaine liée au réseau (`forward-zone:` avec
+  `forward-first: no` + validation stricte `list_forwards` incluant `+i`),
+  attribution CNAME/liste via `rpz-log` conservé strictement en mémoire (jamais
+  écrit dans `unbound.log`), ordre chronologique corrigé (plus récent en haut)
+  et filtres *Tout / Bloqués / Échecs* dans *Activité*, icône de barre des
+  tâches adaptative Option A (5 états + menu dynamique Windows/Linux),
+  `cache-max-negative-ttl: 300`, et exceptions DNSSEC manuelles temporaires en
+  mémoire (`insecure_add`/`insecure_remove`, 15 min / 1 h).
+- **Correctifs terrain intégrés** :
+  - **Délais `unbound-control`** relevés (`fast_reload` : 25 s sur Linux,
+    Windows et macOS ; `status`/`list_forwards`/`list_auth_zones` : 8 s ;
+    garde watchdog : 45 s Linux/Windows et 40 s macOS ; `Engine::ready` : 90 s)
+    et rechargement de fond `filters.tick` non fatal pour éviter les plantages
+    en boucle sur de grosses listes RPZ comme AdGuard DNS.
+  - **Purge automatique de `last-error.json`** dès le retour à un état sain
+    (`healthy`) et masquage de `previous_error` dans *Aide* tant que le service
+    est sain.
+  - **NetBird & WireGuard hors NetworkManager** : détection dans `network.py`
+    (marqueur `/etc/resolv.conf`, `wt0`, sous-réseaux WireGuard) et détection
+    asynchrone `system_reaches_app` dans `Inspector` pour supprimer le faux
+    bandeau « autre serveur DNS » lorsqu’un VPN relaie déjà vers KORBEN DNS (et
+    guider la cohabitation NetBird sinon).
+- **Tests automatisés** : 40 tests des correctifs et signatures Unbound, 246
+  tests Rust macOS (1 ignoré), 55 tests Node UI, 35 `network_test.py`, tests
+  `korben-dns-site` (`build.py`, `check_site.py` avec vérification Ed25519 de
+  `latest.json.sig`, `test_release.py`).
+- **macOS ARM64** (`.app` signé Developer ID, notarisé Apple et agrafé) :
+  `localization_integration.py`, `settings_integration.py`,
+  `appearance_integration.py`, `filtering_integration.py` (15/15 en direct sur
+  Unbound 1.26.3), et test E2E en direct des 10 nouveautés (`pause-filters`,
+  `add-dnssec-exception`/`remove-dnssec-exception` sur `dnssec-failed.org`,
+  `flush-domain`, `private-domain`, `forward-zone`, `cache-max-negative-ttl`,
+  non-fuite `rpz: applied` dans `unbound.log`, `check-updates` fail-closed).
+- **Debian 13 ARM64** (Lima VZ) : installation `.deb`, `desktop-file-validate`,
+  `ldd`, purge automatique d’un `last-error.json` périmé au passage `healthy`,
+  frontière IPC `peer.rs`, récursion directe + DNSSEC, blocage A/AAAA/TXT/HTTPS,
+  pause/reprise RPZ, exception DNSSEC temporaire sur `dnssec-failed.org`,
+  `flush_zone`, transfert conditionnel `corp.lan. IN forward +i 192.0.2.53` seul
+  et combiné avec DoT DNS4EU sous blocage port 53 (`nftables` DNAT), secours
+  automatique au démarrage, retour direct, restauration DNS et désinstallation
+  propres.
+- **Windows 11 24H2 ARM64** (QEMU HVF snapshot, installateur x64 en émulation) :
+  installation silencieuse NSIS, Unbound 1.26.3, `cache-max-negative-ttl: 300`,
+  récursion directe + DNSSEC, frontière `peer.rs`, transfert conditionnel
+  `corp.lan. IN forward +i 192.0.2.53`, blocage A/AAAA/HTTPS/TXT, non-fuite
+  `rpz: applied` dans `unbound.log`, pause/reprise RPZ, exception DNSSEC
+  temporaire sur `dnssec-failed.org`, `flush_zone`, `check-updates` fail-closed,
+  DoT DNS4EU combiné avec la zone conditionnelle, désinstallation propre et
+  restauration des DNS.
+- **Non exécutés** : macOS Intel (compilé, signé, notarisé et vérifié sans
+  exécution Rosetta), Linux x86-64 et paquets RPM (vérifiés structurellement,
+  mêmes dépendances portables), Windows x64 natif et relais sous Windows.
+
 ## Sortie multi-OS 0.8.33 — macOS build 51 (Apple Silicon & Intel), Windows x64 et Linux x86-64/ARM64
 
 Cette version aligne Windows et Linux à parité complète avec macOS sur le

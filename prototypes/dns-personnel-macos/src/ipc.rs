@@ -22,6 +22,19 @@ pub enum Request {
     ClearActivity,
     RefreshRoot,
     RefreshFilters,
+    PauseFilters {
+        seconds: u64,
+    },
+    FlushDomain {
+        domain: String,
+    },
+    AddDnssecException {
+        domain: String,
+        seconds: u64,
+    },
+    RemoveDnssecException {
+        domain: String,
+    },
     Reconnect,
     CheckFilter {
         domain: String,
@@ -42,8 +55,10 @@ pub enum Action {
     RefreshRoot,
 }
 pub fn snapshot(paths: &Paths) -> Result<serde_json::Value> {
+    let lan = preferences::lan();
+    let current_network_id = preferences::current_network_id(&lan);
     Ok(
-        serde_json::json!({"preferences":preferences::load(paths)?,"lan":preferences::lan(),"activity":activity::list(),"filtering":crate::filtering::snapshot(),"fallback_presets":crate::encrypted_fallback::presets(),"relay_official_available":crate::relay::official_available()}),
+        serde_json::json!({"preferences":preferences::load(paths)?,"lan":lan,"current_network_id":current_network_id,"activity":activity::list(),"filtering":crate::filtering::snapshot(),"dnssec_exceptions":crate::dnssec_exceptions::list(),"fallback_presets":crate::encrypted_fallback::presets(),"relay_official_available":crate::relay::official_available()}),
     )
 }
 fn diagnostic_snapshot(paths: &Paths, active: bool) -> Result<serde_json::Value> {
@@ -298,6 +313,44 @@ fn dispatch_request(
                 action = Action::Stop;
             }
             Request::RefreshFilters => crate::filtering::request_refresh(),
+            Request::PauseFilters { seconds } => {
+                let until = crate::filtering::pause_for(seconds)?;
+                if active {
+                    let op = if until > 0 { "rpz_disable" } else { "rpz_enable" };
+                    for zone in crate::filtering::PAUSE_RPZ_ZONES {
+                        let _ = runtime::control(paths, &[op, zone]);
+                    }
+                }
+            }
+            Request::FlushDomain { domain } => {
+                let clean = crate::filtering::domain(&domain)
+                    .map_err(|_| "Nom de domaine invalide.")?;
+                if !active {
+                    return Err("Activez le DNS avant de vider le cache d’un domaine.".into());
+                }
+                let fqdn = format!("{clean}.");
+                runtime::control(paths, &["flush_zone", &fqdn])?;
+            }
+            Request::AddDnssecException { domain, seconds } => {
+                let entry = crate::dnssec_exceptions::add(&domain, seconds)?;
+                if active {
+                    let fqdn = format!("{}.", entry.domain);
+                    if let Err(err) = runtime::control(paths, &["insecure_add", &fqdn]) {
+                        let _ = crate::dnssec_exceptions::remove(&entry.domain);
+                        return Err(err);
+                    }
+                    let _ = runtime::control(paths, &["flush_zone", &fqdn]);
+                }
+            }
+            Request::RemoveDnssecException { domain } => {
+                let clean = crate::dnssec_exceptions::validate_domain(&domain)?;
+                let _ = crate::dnssec_exceptions::remove(&clean)?;
+                if active {
+                    let fqdn = format!("{clean}.");
+                    let _ = runtime::control(paths, &["insecure_remove", &fqdn]);
+                    let _ = runtime::control(paths, &["flush_zone", &fqdn]);
+                }
+            }
             Request::Reconnect => {
                 if active {
                     crate::recovery::request();
@@ -375,7 +428,13 @@ fn dispatch_request(
                     action = Action::RestartTransport;
                 } else if active && old.share_lan != new.share_lan {
                     action = Action::Restart;
-                } else if active && (old.zones != new.zones || old.filtering != new.filtering) {
+                } else if active
+                    && (old.zones != new.zones
+                        || old.private_domains != new.private_domains
+                        || old.forward_zones != new.forward_zones
+                        || old.filtering != new.filtering
+                        || (new.filtering.enabled && old.logging() != new.logging()))
+                {
                     // Do not acknowledge new rules until Unbound uses them.
                     if let Err(error) = reload() {
                         preferences::save(paths, old)?;
@@ -590,7 +649,7 @@ mod tests {
         prefs.filtering.enabled = true;
         prefs.filtering.block = vec!["korben.info".into()];
         prefs.filtering.sources.push(crate::filtering::Source { name:"Secret subscription name".into(),
-            url:"https://lists.example.net/private.txt".into(), enabled:true });
+            url:"https://lists.example.net/private.txt".into(), enabled:true, include_subdomains:false });
         let mut fallback = crate::encrypted_fallback::presets().remove(0);
         fallback.addresses = vec!["10.88.2.34".parse().unwrap()];
         prefs.encrypted_fallback = Some(fallback);

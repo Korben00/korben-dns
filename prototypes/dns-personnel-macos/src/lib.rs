@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod authorization;
 pub mod config;
+pub mod dnssec_exceptions;
 pub mod encrypted_fallback;
 mod engine_user;
 pub(crate) use engine_user::identity as bridge_identity;
@@ -25,6 +26,7 @@ pub mod service;
 mod test_engine;
 pub mod tls;
 pub mod ui_session;
+pub mod updates;
 pub mod wire;
 
 use serde::{Deserialize, Serialize};
@@ -397,6 +399,10 @@ impl ResolverMetrics {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Status {
     #[serde(default)]
@@ -440,6 +446,10 @@ pub struct Status {
     pub doh_queries: u64,
     #[serde(default)]
     pub certificate_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub filters_paused_until: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dnssec_exceptions: Vec<crate::dnssec_exceptions::DnssecException>,
     #[serde(default)]
     pub controller_pid: u32,
     /// Monotonic within this controller. Changes on every engine launch,
@@ -478,6 +488,8 @@ pub fn status(paths: &Paths) -> Result<Status> {
             cache_hits: 0,
             doh_queries: 0,
             certificate_warning: None,
+            filters_paused_until: 0,
+            dnssec_exceptions: Vec::new(),
             controller_pid: 0,
             engine_generation: 0,
             resolver_metrics: None,

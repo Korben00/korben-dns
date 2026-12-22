@@ -3,6 +3,8 @@
 pub mod activity;
 #[path = "../../../dns-personnel-macos/src/config.rs"]
 pub mod config;
+#[path = "../../../dns-personnel-macos/src/dnssec_exceptions.rs"]
+pub mod dnssec_exceptions;
 #[path = "../../../dns-personnel-macos/src/encrypted_fallback.rs"]
 pub mod encrypted_fallback;
 #[path = "../../../dns-personnel-macos/src/filtering.rs"]
@@ -31,6 +33,8 @@ pub mod tls;
 pub mod trust;
 #[path = "../../../dns-personnel-macos/src/ui_session.rs"]
 pub mod ui_session;
+#[path = "../../../dns-personnel-macos/src/updates.rs"]
+pub mod updates;
 pub mod wfp;
 #[path = "../../../dns-personnel-macos/src/wire.rs"]
 pub mod wire;
@@ -316,6 +320,9 @@ impl Drop for Lock {
         let _ = self.0.unlock();
     }
 }
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,7 +353,12 @@ pub struct Status {
     pub queries: u64,
     pub cache_hits: u64,
     pub doh_queries: u64,
+    #[serde(default)]
     pub certificate_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub filters_paused_until: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dnssec_exceptions: Vec<crate::dnssec_exceptions::DnssecException>,
     pub controller_pid: u32,
     #[serde(default)]
     pub engine_generation: u64,
@@ -394,6 +406,8 @@ impl Default for Status {
             cache_hits: 0,
             doh_queries: 0,
             certificate_warning: None,
+            filters_paused_until: 0,
+            dnssec_exceptions: Vec::new(),
             clock_wrong: false,
             unprivileged_port_warning: None,
             conflict_program: None,

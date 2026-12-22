@@ -30,6 +30,28 @@ struct ResolverStatus: Decodable {
     // that produced a test, especially across repairs under one controller.
     var controller_pid: UInt32? = nil
     var engine_generation: UInt64? = nil
+    var filters_paused_until: UInt64? = nil
+    var dnssec_exceptions: [DnssecExceptionInfo]? = nil
+}
+struct DnssecExceptionInfo: Decodable, Hashable {
+    let domain: String
+    let expires_at: UInt64
+}
+struct ForwardZone: Codable, Hashable {
+    var domain: String
+    var servers: [String]
+    var network_id: String? = nil
+}
+struct UpdateCheckResult: Decodable, Equatable {
+    let current_version: String
+    let latest_version: String
+    let available: Bool
+    let released_at: String
+    let url: String
+    let releases_url: String
+    let notes_fr: [String]
+    let notes_en: [String]
+    let checked_at: UInt64
 }
 struct ServiceInfo: Decodable { let installed: Bool; let owner_matches: Bool?; let status: ResolverStatus?; let version: String?; var build: String? = nil }
 struct DNSRoute: Decodable {
@@ -38,7 +60,27 @@ struct DNSRoute: Decodable {
 }
 struct PrivateRecord: Codable, Hashable { var host: String; var ip: String }
 struct PrivateZone: Codable, Hashable { var suffix: String; var records: [PrivateRecord] }
-struct DNSFilterSource: Codable, Hashable { var name: String; var url: String; var enabled = true }
+struct DNSFilterSource: Codable, Hashable {
+    var name: String; var url: String; var enabled = true; var include_subdomains = false
+    init(name: String, url: String, enabled: Bool = true, include_subdomains: Bool = false) {
+        self.name = name; self.url = url; self.enabled = enabled; self.include_subdomains = include_subdomains
+    }
+    enum CodingKeys: String, CodingKey { case name, url, enabled, include_subdomains }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        url = try c.decode(String.self, forKey: .url)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        include_subdomains = try c.decodeIfPresent(Bool.self, forKey: .include_subdomains) ?? false
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name, forKey: .name)
+        try c.encode(url, forKey: .url)
+        try c.encode(enabled, forKey: .enabled)
+        if include_subdomains { try c.encode(true, forKey: .include_subdomains) }
+    }
+}
 struct DNSFilterSettings: Codable, Equatable {
     var enabled = false; var sources: [DNSFilterSource] = []; var allow: [String] = []; var block: [String] = []
     init() {}
@@ -51,8 +93,14 @@ struct DNSFilterSettings: Codable, Equatable {
         block = try c.decodeIfPresent([String].self, forKey: .block) ?? []
     }
 }
-struct DNSFilterSourceInfo: Decodable { let url: String; let rules: Int; let ignored: Int; let updated_at: Double; let error: String? }
-struct DNSFilterInfo: Decodable { var updating = false; var sources: [DNSFilterSourceInfo] = []; var rules = 0 }
+struct DNSFilterSourceInfo: Decodable {
+    let url: String; let rules: Int; let ignored: Int; let updated_at: Double; let error: String?
+    var has_exact_only: Bool? = nil
+}
+struct DNSFilterInfo: Decodable {
+    var updating = false; var sources: [DNSFilterSourceInfo] = []; var rules = 0
+    var paused_until: UInt64? = nil
+}
 struct EncryptedUpstream: Codable, Hashable {
     var label: String; var tls_name: String; var addresses: [String]; var port: Int; var country: String
     /// The resolver passes part of the user's IP address to websites (EDNS Client Subnet).
@@ -76,7 +124,11 @@ extension EncryptedUpstream {
         client_subnet = try c.decodeIfPresent(Bool.self, forKey: .client_subnet) ?? false
     }
 }
-struct DNSFilterDecision: Decodable { let domain: String; let blocked: Bool; let reason: String; let source: String? }
+struct DNSFilterDecision: Decodable {
+    let domain: String; let blocked: Bool; let reason: String; let source: String?
+    var alias: String? = nil
+    var paused: Bool? = nil
+}
 struct RelayPreferences: Codable, Equatable {
     enum Mode: String, Codable, Equatable { case official, custom }
     var mode: Mode
@@ -95,13 +147,15 @@ private func relayDisplayLabel(_ label: String?) -> String {
 struct Preferences: Codable {
     var enabled = true; var share_lan = false; var manage_system_dns = true
     var activity_until: UInt64 = 0; var zones: [PrivateZone] = []
+    var private_domains: [String] = []
+    var forward_zones: [ForwardZone] = []
     var filtering = DNSFilterSettings()
     // Off by default; encoded only when set, so older versions keep reading the file.
     var encrypted_fallback: EncryptedUpstream? = nil
     var encrypted_fallback_always = false
     var relay: RelayPreferences? = nil
     init() {}
-    enum CodingKeys: String, CodingKey { case enabled, share_lan, manage_system_dns, activity_until, zones, filtering, encrypted_fallback, encrypted_fallback_always, relay }
+    enum CodingKeys: String, CodingKey { case enabled, share_lan, manage_system_dns, activity_until, zones, private_domains, forward_zones, filtering, encrypted_fallback, encrypted_fallback_always, relay }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
@@ -109,6 +163,8 @@ struct Preferences: Codable {
         manage_system_dns = try c.decodeIfPresent(Bool.self, forKey: .manage_system_dns) ?? true
         activity_until = try c.decodeIfPresent(UInt64.self, forKey: .activity_until) ?? 0
         zones = try c.decodeIfPresent([PrivateZone].self, forKey: .zones) ?? []
+        private_domains = try c.decodeIfPresent([String].self, forKey: .private_domains) ?? []
+        forward_zones = try c.decodeIfPresent([ForwardZone].self, forKey: .forward_zones) ?? []
         filtering = try c.decodeIfPresent(DNSFilterSettings.self, forKey: .filtering) ?? DNSFilterSettings()
         encrypted_fallback = try c.decodeIfPresent(EncryptedUpstream.self, forKey: .encrypted_fallback)
         encrypted_fallback_always = try c.decodeIfPresent(Bool.self, forKey: .encrypted_fallback_always) ?? false
@@ -121,6 +177,8 @@ struct Preferences: Codable {
         try c.encode(manage_system_dns, forKey: .manage_system_dns)
         try c.encode(activity_until, forKey: .activity_until)
         try c.encode(zones, forKey: .zones)
+        if !private_domains.isEmpty { try c.encode(private_domains, forKey: .private_domains) }
+        if !forward_zones.isEmpty { try c.encode(forward_zones, forKey: .forward_zones) }
         try c.encode(filtering, forKey: .filtering)
         try c.encodeIfPresent(encrypted_fallback, forKey: .encrypted_fallback)
         // Older services reject unknown preferences. Merely opening the new
@@ -167,6 +225,7 @@ struct Resolution: Decodable {
     let at: Double; let client: String; let domain: String; let kind: String; let result: String
     let duration_ms: Double?; let source: String?
     var blocked_by: String? = nil
+    var blocked_alias: String? = nil
     var performance: String {
         let origin: String
         switch source {
@@ -227,6 +286,8 @@ struct ProbeResult: Decodable {
 }
 struct Snapshot: Decodable {
     let preferences: Preferences; let lan: [LAN]; let activity: [Resolution]; let filtering: DNSFilterInfo?
+    var current_network_id: String? = nil
+    var dnssec_exceptions: [DnssecExceptionInfo]? = nil
     var fallback_presets: [EncryptedUpstream]? = nil
     var relay_official_available: Bool? = nil
 }
@@ -616,10 +677,21 @@ enum Bridge {
         }
         if args.dropFirst().first == "--system", let name = args.first {
             switch name {
-            case "inspect", "reconnect", "start", "refresh-filters", "refresh-root":
+            case "inspect", "reconnect", "start", "refresh-filters", "refresh-root", "clear-activity":
                 return try control(name.replacingOccurrences(of: "-", with: "_"))
             case "check-filter" where args.count == 4 && args[2] == "--name":
                 return try control("check_filter", ["domain": args[3]])
+            case "pause-filters" where args.count == 4 && args[2] == "--seconds",
+                 "pause-filters" where args.count == 4 && args[2] == "--duration":
+                guard let secs = UInt64(args[3]) else { throw POSIXError(.EINVAL) }
+                return try control("pause_filters", ["seconds": secs])
+            case "flush-domain" where args.count == 4 && args[2] == "--name":
+                return try control("flush_domain", ["domain": args[3]])
+            case "add-dnssec-exception" where args.count == 6 && args[2] == "--name" && args[4] == "--seconds":
+                guard let secs = UInt64(args[5]) else { throw POSIXError(.EINVAL) }
+                return try control("add_dnssec_exception", ["domain": args[3], "seconds": secs])
+            case "remove-dnssec-exception" where args.count == 4 && args[2] == "--name":
+                return try control("remove_dnssec_exception", ["domain": args[3]])
             default: throw POSIXError(.EINVAL)
             }
         }
@@ -690,6 +762,13 @@ enum ResolutionKind: Equatable {
     @Published private(set) var activationFailed = false
     @Published var error: String?
     @Published var refreshError: String? { didSet { observeTestContext() } }
+    @Published var currentNetworkID: String?
+    @Published var dnssecExceptions: [DnssecExceptionInfo] = []
+    @Published var updateInfo: UpdateCheckResult?
+    @Published var updateChecking = false
+    @Published var updateError: String?
+    @Published var autoCheckUpdates = UserDefaults.standard.bool(forKey: "AutoCheckUpdates")
+    private var autoUpdateChecked = false
     @Published private var preferencesLoaded = false
     @Published private var serviceIdentified = false
     @Published private var ownerMismatch = false
@@ -882,10 +961,18 @@ enum ResolutionKind: Equatable {
         if route.default_servers.isEmpty { return L("Aucun DNS annoncé") }
         return L("Autre DNS")
     }
+    var filtersPausedMinutes: Int {
+        guard active && prefs.filtering.enabled else { return 0 }
+        let until = max(status?.filters_paused_until ?? 0, filterInfo.paused_until ?? 0)
+        let now = UInt64(Date().timeIntervalSince1970)
+        guard until > now else { return 0 }
+        return Int((until - now + 59) / 60)
+    }
     var filterSummary: String {
         guard canEditPreferences, powerAction == nil else { return L("Non vérifié") }
         guard prefs.filtering.enabled else { return L("Désactivés") }
         guard active && !networkDNSYielded && resolutionKind != .carrier else { return L("En pause") }
+        if filtersPausedMinutes > 0 { return L("En pause (%@ min)", String(filtersPausedMinutes)) }
         if filterInfo.updating { return L("Actualisation…") }
         if filterInfo.sources.contains(where: { $0.error != nil }) { return L("Listes à vérifier") }
         return filterInfo.rules == 1 ? L("1 règle") : L("%@ règles", filterInfo.rules.formatted(.number.locale(AppLanguage.locale)))
@@ -1063,6 +1150,10 @@ enum ResolutionKind: Equatable {
         LaunchDelegate.applicationModel = self
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in Task { @MainActor in await self?.refresh() } }
         Task { await refresh() }
+        if autoCheckUpdates && !autoUpdateChecked {
+            autoUpdateChecked = true
+            checkUpdates(silent: true)
+        }
     }
     func refresh() async {
         guard pollingEnabled && !quitting && !polling && powerAction == nil else { return }; polling = true; defer { polling = false }
@@ -1117,6 +1208,8 @@ enum ResolutionKind: Equatable {
         do { snapshot = try result.get() }
         catch { refreshError = error.localizedDescription; return }
         prefs = snapshot.preferences; lan = snapshot.lan; activity = snapshot.activity; filterInfo = snapshot.filtering ?? DNSFilterInfo(); fallbackPresets = snapshot.fallback_presets ?? []
+        currentNetworkID = snapshot.current_network_id
+        dnssecExceptions = snapshot.dnssec_exceptions ?? status?.dnssec_exceptions ?? []
         relayOfficialAvailable = snapshot.relay_official_available
         preferencesLoaded = true
         refreshError = nil
@@ -1432,6 +1525,81 @@ enum ResolutionKind: Equatable {
         var p = prefs; p.filtering.allow.append(name)
         save(p, failure: { self.filterError = $0 }, completion: { ok in if ok { Task { self.checkFilter(name) } } })
     }
+    func blockDomain(_ name: String) {
+        let clean = PrivateDomainInput.host(name)
+        let rule = "||\(clean)^"
+        guard !clean.isEmpty, !prefs.filtering.block.contains(rule), prefs.filtering.block.count < 512 else { return }
+        var p = prefs; p.filtering.block.append(rule); p.filtering.enabled = true
+        save(p, failure: { self.filterError = $0 })
+    }
+    func pauseFilters(seconds: UInt64) {
+        guard controlReady && !busy else { return }; busy = true; filterError = nil
+        Task {
+            do { _ = try await Task.detached { try Bridge.execute(["pause-filters", "--system", "--seconds", String(seconds)]) }.value }
+            catch { filterError = error.localizedDescription }
+            busy = false; await refresh()
+        }
+    }
+    func flushDomain(_ domain: String, thenTest: Bool = false) {
+        let clean = PrivateDomainInput.host(domain)
+        guard controlReady && active && !busy && !clean.isEmpty else { return }
+        busy = true; error = nil
+        Task {
+            do { _ = try await Task.detached { try Bridge.execute(["flush-domain", "--system", "--name", clean]) }.value }
+            catch { self.error = error.localizedDescription }
+            busy = false
+            if thenTest {
+                testName = clean
+                test()
+            }
+        }
+    }
+    func addDnssecException(_ domain: String, seconds: UInt64) {
+        let clean = PrivateDomainInput.host(domain)
+        guard controlReady && active && !busy && !clean.isEmpty else { return }
+        busy = true; error = nil
+        Task {
+            do { _ = try await Task.detached { try Bridge.execute(["add-dnssec-exception", "--system", "--name", clean, "--seconds", String(seconds)]) }.value }
+            catch { self.error = error.localizedDescription }
+            busy = false; await refresh()
+        }
+    }
+    func removeDnssecException(_ domain: String) {
+        let clean = PrivateDomainInput.host(domain)
+        guard controlReady && !busy && !clean.isEmpty else { return }
+        busy = true; error = nil
+        Task {
+            do { _ = try await Task.detached { try Bridge.execute(["remove-dnssec-exception", "--system", "--name", clean]) }.value }
+            catch { self.error = error.localizedDescription }
+            busy = false; await refresh()
+        }
+    }
+    func clearActivity() {
+        guard controlReady && !busy else { return }; busy = true
+        Task {
+            _ = try? await Task.detached { try Bridge.execute(["clear-activity", "--system"]) }.value
+            busy = false; await refresh()
+        }
+    }
+    func setAutoCheckUpdates(_ enabled: Bool) {
+        autoCheckUpdates = enabled
+        UserDefaults.standard.set(enabled, forKey: "AutoCheckUpdates")
+    }
+    func checkUpdates(silent: Bool = false) {
+        guard !updateChecking else { return }
+        updateChecking = true
+        if !silent { updateError = nil }
+        Task {
+            do {
+                let data = try await Task.detached { try Bridge.execute(["check-updates"]) }.value
+                updateInfo = try JSONDecoder().decode(UpdateCheckResult.self, from: data)
+                updateError = nil
+            } catch {
+                if !silent { updateError = L("Impossible de vérifier les mises à jour pour le moment.") }
+            }
+            updateChecking = false
+        }
+    }
 }
 
 private struct MenuBarWindowReader: NSViewRepresentable {
@@ -1549,9 +1717,39 @@ struct Popover: View {
                 Text(model.powerAction?.detail ?? model.connectionDetail)
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 resolutionBadge
+                if !model.dnssecExceptions.isEmpty {
+                    Button { model.settingsPage = .activity; model.showSettings() } label: {
+                        Label(L("%@ exception(s) DNSSEC active(s)", String(model.dnssecExceptions.count)), systemImage: "exclamationmark.shield.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.red)
+                    }.buttonStyle(.plain)
+                }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(15)
                 .background(stateColor.opacity(scheme == .dark ? 0.13 : 0.065), in: RoundedRectangle(cornerRadius: 16))
                 .padding(.bottom, 12)
+
+            if let upd = model.updateInfo, upd.available {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Version %@ disponible", upd.latest_version)).font(.system(size: 12, weight: .semibold))
+                        Text(L("Signature vérifiée · dns.korben.info")).font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(L("Voir")) { model.settingsPage = .advanced; model.showSettings() }.controlSize(.small)
+                }.padding(10)
+                    .background(KorbenBrand.blue.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.bottom, 10)
+            }
+            if model.filtersPausedMinutes > 0 {
+                HStack(spacing: 8) {
+                    Text(L("Filtres en pause · %@ min", String(model.filtersPausedMinutes)))
+                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(KorbenBrand.orange)
+                    Spacer()
+                    Button(L("Reprendre")) { model.pauseFilters(seconds: 0) }.controlSize(.small).disabled(model.busy)
+                }.padding(10)
+                    .background(KorbenBrand.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.bottom, 10)
+            }
 
             dnsCard
             if model.refreshError == nil && model.active && model.route?.local_default != true && model.resolutionKind != .carrier {
@@ -1635,6 +1833,19 @@ struct Popover: View {
             shortcut(.general, title: L("DNS système"), value: model.systemDNSSummary)
             Divider()
             shortcut(.filters, title: L("Filtres"), value: model.filterSummary)
+            if model.active && model.prefs.filtering.enabled && model.filtersPausedMinutes == 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "pause.circle").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text(L("Pause filtres")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button(L("5 min")) { model.pauseFilters(seconds: 300) }
+                        .buttonStyle(.bordered).controlSize(.mini).disabled(model.busy)
+                    Button(L("15 min")) { model.pauseFilters(seconds: 900) }
+                        .buttonStyle(.bordered).controlSize(.mini).disabled(model.busy)
+                    Button(L("1 h")) { model.pauseFilters(seconds: 3600) }
+                        .buttonStyle(.bordered).controlSize(.mini).disabled(model.busy)
+                }
+            }
             Divider()
             HStack(spacing: 10) {
                 Image(systemName: "desktopcomputer").font(.system(size: 18)).foregroundStyle(blue)

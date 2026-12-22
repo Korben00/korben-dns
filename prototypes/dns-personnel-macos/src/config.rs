@@ -271,6 +271,7 @@ server:
     prefetch: yes
     prefetch-key: yes
     infra-keep-probing: yes
+    cache-max-negative-ttl: 300
     msg-cache-size: 8m
     rrset-cache-size: 16m
     outgoing-range: 1024
@@ -363,9 +364,12 @@ remote-control:
         text = text.replacen("server:\n", "server:\n    tcp-auth-query-timeout: 8000\n", 1);
     }
     let zones = prefs.renderable_zones(paths);
+    let lans = interfaces();
+    let current_net = crate::preferences::current_network_id(&lans);
+    let forward_zones = prefs.renderable_forward_zones(paths, current_net.as_deref());
     let mut extras = String::new();
     if prefs.share_lan {
-        extras.push_str(&lan_listeners(port, &interfaces()));
+        extras.push_str(&lan_listeners(port, &lans));
     }
     for zone in &zones {
         extras.push_str(&format!(
@@ -385,7 +389,25 @@ remote-control:
             ));
         }
     }
-    if prefs.logging() {
+    for domain in &prefs.private_domains {
+        extras.push_str(&format!("    private-domain: \"{domain}.\"\n"));
+    }
+    let mut forward_blocks = String::new();
+    for fwd in &forward_zones {
+        extras.push_str(&format!(
+            "    private-domain: \"{}.\"\n    domain-insecure: \"{}.\"\n",
+            fwd.domain, fwd.domain
+        ));
+        forward_blocks.push_str(&format!(
+            "forward-zone:\n    name: \"{}.\"\n    forward-first: no\n",
+            fwd.domain
+        ));
+        for server in &fwd.servers {
+            forward_blocks.push_str(&format!("    forward-addr: {server}\n"));
+        }
+    }
+    let logging = prefs.logging();
+    if logging {
         text = text
             .replace("log-queries: no", "log-queries: yes")
             .replace("log-replies: no", "log-replies: yes");
@@ -395,10 +417,14 @@ remote-control:
         &format!("{extras}remote-control:\n"),
         1,
     );
-    let policy = crate::filtering::render(
+    if !forward_blocks.is_empty() {
+        text.push_str(&forward_blocks);
+    }
+    let policy = crate::filtering::render_with_log(
         paths,
         &prefs.filtering,
         &zones.into_iter().cloned().collect::<Vec<_>>(),
+        logging,
     )?;
     if !policy.is_empty() {
         text.push_str(&policy);
@@ -617,5 +643,46 @@ mod tests {
         assert!(verifies_tls(&paths).is_ok());
         std::fs::write(paths.config(), text.replace(WINDOWS_TLS_DIRECTIVE, "")).unwrap();
         assert!(verifies_tls(&paths).is_err());
+    }
+    #[test]
+    fn renders_private_domains_forward_zones_negative_ttl_and_rpz_log() {
+        let _shared = crate::health::MONITOR_GENERATION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let folder = std::env::temp_dir().join(format!("dns-cfg-10ideas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths = Paths { project: folder.clone(), state: folder.clone() };
+        let mut prefs = crate::preferences::Preferences::default();
+        prefs.private_domains = vec!["plex.direct".into()];
+        prefs.forward_zones = vec![
+            crate::preferences::ForwardZone {
+                domain: "intra.example.org".into(),
+                servers: vec!["10.8.0.1".parse().unwrap()],
+                network_id: Some("192.168.1.0/24".into()),
+            },
+            crate::preferences::ForwardZone {
+                domain: "other.example.org".into(),
+                servers: vec!["10.9.0.1".parse().unwrap()],
+                network_id: Some("10.0.0.0/24".into()),
+            },
+        ];
+        prefs.activity_until = crate::now() + 120;
+        prefs.filtering.enabled = true;
+        prefs.filtering.block = vec!["ads.example".into()];
+        crate::preferences::save(&paths, prefs).unwrap();
+        let lans = vec![crate::preferences::Lan {
+            interface: "en0".into(),
+            address: "192.168.1.42".parse().unwrap(),
+            network: "192.168.1.0/24".into(),
+        }];
+        let text = render_with_lan(&paths, 15353, None, false, "testuser", None, || lans).unwrap();
+        assert!(text.contains("cache-max-negative-ttl: 300\n"));
+        assert!(text.contains("private-domain: \"plex.direct.\"\n"));
+        assert!(text.contains("private-domain: \"intra.example.org.\"\n"));
+        assert!(text.contains("domain-insecure: \"intra.example.org.\"\n"));
+        assert!(text.contains("forward-zone:\n    name: \"intra.example.org.\"\n    forward-first: no\n    forward-addr: 10.8.0.1\n"));
+        assert!(!text.contains("other.example.org"));
+        assert!(text.contains("rpz-log: yes\n    rpz-log-name: \"filters\"\n"));
+        assert!(text.contains("rpz-log: yes\n    rpz-log-name: \"personal\"\n"));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

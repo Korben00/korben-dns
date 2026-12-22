@@ -54,3 +54,20 @@
 .support-header{display:flex;align-items:center;gap:14px}
 .support-header h3{font-size:18px;letter-spacing:-.2px}
 .support-hero .content>p{font-size:14px}
+button.xs{font-size:12px;padding:5px 9px;border-radius:8px}
+button.xs.active-seg{background:var(--blue);color:#fff}
+.home-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:12px;font-size:12.5px}
+.home-banner.info{background:var(--selected);border:1px solid color-mix(in srgb,var(--blue) 35%,var(--line))}
+.home-banner.warning{background:color-mix(in srgb,var(--orange) 12%,var(--card));border:1px solid color-mix(in srgb,var(--orange) 45%,var(--line))}
+.filter-pause-row{padding-top:8px;padding-bottom:8px}
+.filter-pause-row .caption{display:inline-flex;align-items:center;gap:6px;font-weight:550}
+.filter-pause-row .caption svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2}
+.pill-btn{margin-top:8px;font-size:12px;padding:5px 10px;border-radius:99px;background:color-mix(in srgb,var(--danger) 12%,var(--card));color:var(--danger);border:1px solid color-mix(in srgb,var(--danger) 35%,var(--line))}
+.sub-toggle{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px!important}
+.act-actions{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+.act-badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:650;padding:2px 7px;border-radius:99px;background:var(--selected);color:var(--blue);margin-top:4px}
+.act-badge.warning{background:color-mix(in srgb,var(--orange) 14%,var(--card));color:var(--orange)}
+.act-badge.bad{background:color-mix(in srgb,var(--danger) 13%,var(--card));color:var(--danger)}
+.act-badge.good{background:color-mix(in srgb,#187254 14%,var(--card));color:#187254}
+.update-box{background:var(--selected);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.update-notes{margin:0;padding-left:18px;font-size:13px;line-height:1.5}

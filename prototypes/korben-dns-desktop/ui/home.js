@@ -50,6 +50,13 @@ export const homeStrings = {
  supportMe:['Support me','Soutenez-moi'],
  networkYielded:['Network DNS','DNS du réseau'],
  networkYieldedHint:['This network blocks direct DNS. Network DNS is used temporarily; local filtering and DNSSEC are paused until direct access returns.','Ce réseau bloque le DNS direct. Les DNS du réseau sont utilisés temporairement ; le filtrage et DNSSEC sont en pause jusqu’au retour de l’accès direct.'],
+ filtersPausedBanner:['Filters paused · {min} min left','Filtres en pause · {min} min'],
+ filtersPausedResume:['Resume','Reprendre'],
+ filtersPausedShort:['Paused ({min} min)','En pause ({min} min)'],
+ pauseFiltersQuick:['Pause filters','Pause filtres'],
+ updateAvailableBanner:['Version {version} available','Version {version} disponible'],
+ updateAvailableView:['View','Voir'],
+ dnssecActivePill:['{n} temporary DNSSEC exception(s)','{n} exception(s) DNSSEC active(s)'],
 };
 
 export const canRestore = snapshot => snapshot.installed===true&&snapshot.owner_matches===true;
@@ -201,10 +208,18 @@ function currentDnsView(snapshot,pollError,translate) {
 function systemSummary(snapshot,translate) {
  const route=snapshot.network?.route;
  if(typeof route?.local_default!=='boolean')return translate('unverified');
+ const active=engineStarted(snapshot.status);
+ if(!route.local_default&&active&&route.system_reaches_app===true){
+  if(route.netbird_override)return 'KORBEN DNS (NetBird)';
+  if(route.tailscale_override)return 'KORBEN DNS (Tailscale)';
+  if(route.wireguard_override)return 'KORBEN DNS (WireGuard)';
+  return 'KORBEN DNS (VPN)';
+ }
  if(route.tailscale_override)return 'Tailscale';
+ if(route.netbird_override)return 'NetBird';
  if(route.wireguard_conflict)return translate('wireguardConflictShort');
  if(route.wireguard_override)return 'WireGuard';
- if(route.local_default)return engineStarted(snapshot.status)?'KORBEN DNS':'localhost';
+ if(route.local_default)return active?'KORBEN DNS':'localhost';
  return translate(route.default_servers?.length?'otherDNS':'noDNS');
 }
 
@@ -213,13 +228,15 @@ function filterSummary(snapshot,translate,language) {
  if(!snapshot.installed||!preferences?.filtering||status?.phase==='unavailable')return translate('unverified');
  if(!preferences.filtering.enabled)return translate('idleFilters');
  if(!status?.running)return translate('pausedFilters');
+ const pausedLeft=Math.max(0,(status?.filters_paused_until??filtering?.paused_until??0)-Math.floor(Date.now()/1000));
+ if(pausedLeft>0)return translate('filtersPausedShort').replace('{min}',String(Math.ceil(pausedLeft/60)));
  if(filtering?.updating)return translate('updatingFilters');
  if(filtering?.sources?.some(source=>source.error))return translate('checkLists');
  if(!Number.isSafeInteger(filtering?.rules))return translate('unverified');
  return filtering.rules===1?translate('oneRule'):`${filtering.rules.toLocaleString(language)} ${translate('rulesCount')}`;
 }
 
-export function renderHome({snapshot,pending,busy,editable,slowPoll=false,pollError,error,testResult,lang,t,esc,toggle}) {
+export function renderHome({snapshot,pending,busy,editable,slowPoll=false,pollError,error,testResult,updateInfo=null,lang,t,esc,toggle}) {
  const {status,preferences}=snapshot;
  const active=status?.running===true,waiting=!!pending||(!pollError&&(slowPoll||status?.phase==='starting'));
  const state=resolverState(snapshot,pending,pollError,slowPoll,t,lang);
@@ -229,6 +246,8 @@ export function renderHome({snapshot,pending,busy,editable,slowPoll=false,pollEr
  const recovery=canRestore(snapshot)&&!waiting&&!active&&snapshot.network?.route?.local_default===true;
  const currentDns=currentDnsView(snapshot,pollError,t);
  const lan=active&&sharing&&!uncertain&&!status.sharing_error?(snapshot.lan??[]).map(item=>item.address).join(' · '):'';
+ const pausedLeft=active&&preferences?.filtering?.enabled?Math.max(0,(status?.filters_paused_until??snapshot.filtering?.paused_until??0)-Math.floor(Date.now()/1000)):0;
+ const dnssecCount=Array.isArray(status?.dnssec_exceptions)?status.dnssec_exceptions.length:0;
  const icon=path=>`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${path}</svg>`;
  const shortcut=(page,label,value,path)=>`<button class="row shortcut" data-page="${page}">${icon(path)}<span>${esc(t(label))}</span><strong>${esc(value)}</strong>${icon('<path d="m9 6 6 6-6 6"/>')}</button>`;
  const result=error||pollError||testResult?.text;
@@ -236,19 +255,23 @@ export function renderHome({snapshot,pending,busy,editable,slowPoll=false,pollEr
   <header><img class="mascot" src="mascot.svg" alt=""><div><h1>KORBEN DNS</h1><p>${esc(t('title'))}</p></div>
    <button class="icon" data-page="general" aria-label="${esc(t('settings'))}">${icon('<path d="M4 6h5m5 0h6M4 12h10m5 0h1M4 18h1m5 0h10"/><circle cx="11.5" cy="6" r="2.5"/><circle cx="16.5" cy="12" r="2.5"/><circle cx="7.5" cy="18" r="2.5"/>')}</button>
   </header>
+  ${updateInfo?.available?`<div class="home-banner info" id="home-update-banner"><span><strong>${esc(t('updateAvailableBanner').replace('{version}',updateInfo.latest_version))}</strong></span><button class="primary xs" data-page="help">${esc(t('updateAvailableView'))}</button></div>`:''}
   <section class="overview ${state.tone}" aria-label="${esc(t('localEngine'))}">
    <div class="engine"><div><p class="engine-label">${esc(t('localEngine'))}</p><h2 role="status">${esc(state.title)}</h2></div>
     <button id="power" class="power ${waiting?'pending':active&&!uncertain?'on':''}" role="switch" aria-checked="${active&&!uncertain}" aria-busy="${waiting}" aria-label="${esc(uncertain?state.title:t(active?'disable':'enable'))}" ${locked?'disabled':''}>
      <span class="knob">${waiting?'<span class="spinner"></span>':icon('<path d="M18.36 5.64a9 9 0 1 1-12.72 0M12 3v9"/>')}</span>
     </button>
    </div><p class="explanation">${esc(state.hint)}</p>
+   ${dnssecCount>0?`<button class="pill-btn warning" data-page="activity">⚠ ${esc(t('dnssecActivePill').replace('{n}',String(dnssecCount)))}</button>`:''}
    ${!pending&&!pollError&&!slowPoll&&preferences?.enabled&&(status?.clock_wrong||waiting)?`<button id="power-off" class="danger" ${busy?'disabled':''}>${esc(t('disable'))}</button>`:''}
    ${!preferences?.encrypted_fallback&&!preferences?.relay&&(status?.network_dns_yielded===true||(state.tone==='failure'&&(snapshot.startup_diagnostics?.last_engine_failure?.code==='port_53_blocked'||['AUTHORITATIVE_DNS_REFUSED','AUTHORITATIVE_DNS_UNREACHABLE'].includes(status?.health?.network_failure))))?`<button class="help-link" data-page="general">${esc(t('fallbackConfigureShortcut'))}</button>`:''}
    ${state.tone==='failure'?`<button class="help-link" data-page="help">${esc(t('help'))} →</button>`:''}
   </section>
+  ${pausedLeft>0?`<div class="home-banner warning" id="home-pause-banner"><span><strong>${esc(t('filtersPausedBanner').replace('{min}',String(Math.ceil(pausedLeft/60))))}</strong></span><button class="xs" data-filter-pause="0" ${busy?'disabled':''}>${esc(t('filtersPausedResume'))}</button></div>`:''}
   <section class="card">
    ${shortcut('general','systemDNS',uncertain?t('unverified'):systemSummary(snapshot,t),'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>')}
    ${shortcut('filters','filters',uncertain?t('unverified'):filterSummary(snapshot,t,lang),'<path d="M3 5h18M6 12h12m-9 7h6"/>')}
+   ${active&&!uncertain&&preferences?.filtering?.enabled&&pausedLeft===0?`<div class="row filter-pause-row" id="home-pause-quick"><span class="caption">${icon('<circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/>')} ${esc(t('pauseFiltersQuick'))}</span><div class="inline-actions"><button class="xs" data-filter-pause="300" ${busy?'disabled':''}>5 min</button><button class="xs" data-filter-pause="900" ${busy?'disabled':''}>15 min</button><button class="xs" data-filter-pause="3600" ${busy?'disabled':''}>1 h</button></div></div>`:''}
    <div class="row"><div class="details"><span class="caption">${esc(t('currentDNS'))}</span><code>${esc(currentDns.text)}</code></div>
     ${currentDns.copy?`<button class="icon" id="copy-local" data-copy="${esc(currentDns.copy)}" aria-label="${esc(t('copy'))} ${esc(currentDns.copy)}">${icon('<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>')}</button>`:''}
    </div>

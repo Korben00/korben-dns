@@ -16,6 +16,14 @@ pub struct Zone {
     pub records: Vec<Record>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardZone {
+    pub domain: String,
+    pub servers: Vec<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     pub enabled: bool,
@@ -23,6 +31,10 @@ pub struct Preferences {
     pub manage_system_dns: bool,
     pub activity_until: u64,
     pub zones: Vec<Zone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_zones: Vec<ForwardZone>,
     pub filtering: crate::filtering::Settings,
     /// None: on an intercepting network the Mac uses the network's DNS.
     /// Left out of the file when unset, so older builds (which refuse unknown
@@ -45,6 +57,8 @@ impl Default for Preferences {
             manage_system_dns: true,
             activity_until: 0,
             zones: Vec::new(),
+            private_domains: Vec::new(),
+            forward_zones: Vec::new(),
             filtering: Default::default(),
             encrypted_fallback: None,
             encrypted_fallback_always: false,
@@ -72,6 +86,16 @@ impl Preferences {
                 zone.suffix
             ));
         }
+        if let Some(fwd) = value
+            .forward_zones
+            .iter()
+            .find(|f| !f.domain.contains('.') && delegated(&published, &f.domain))
+        {
+            return Err(format!(
+                ".{} est une extension publique et ne peut pas être redirigée en entier.",
+                fwd.domain
+            ));
+        }
         Ok(value)
     }
     /// Zones safe to render into the engine configuration: syntactically
@@ -84,6 +108,25 @@ impl Preferences {
         self.zones
             .iter()
             .filter(|z| !delegated(&published, &z.suffix))
+            .collect()
+    }
+    /// Domain forwarding rules active for `current_network` and safe to render.
+    pub fn renderable_forward_zones(
+        &self,
+        paths: &Paths,
+        current_network: Option<&str>,
+    ) -> Vec<&ForwardZone> {
+        let published = published_root(paths);
+        self.forward_zones
+            .iter()
+            .filter(|f| {
+                (f.domain.contains('.') || !delegated(&published, &f.domain))
+                    && match (&f.network_id, current_network) {
+                        (None, _) => true,
+                        (Some(expected), Some(actual)) => expected == actual,
+                        (Some(_), None) => false,
+                    }
+            })
             .collect()
     }
     /// Syntax and limits only; no file access.
@@ -148,6 +191,91 @@ impl Preferences {
         }
         if total > 256 {
             return Err("256 enregistrements privés au maximum.".into());
+        }
+        if self.private_domains.len() > 64 {
+            return Err("64 exceptions anti-rebinding au maximum.".into());
+        }
+        let mut clean_private = Vec::with_capacity(self.private_domains.len());
+        for raw in &self.private_domains {
+            let d = crate::filtering::domain(raw)
+                .map_err(|_| "Exception anti-rebinding invalide : indiquez un nom de domaine complet (ex. plex.direct), pas une extension entière.")?;
+            if d == "dns-personnel.test"
+                || d.ends_with(".dns-personnel.test")
+                || d.ends_with(".local")
+                || d.ends_with(".localhost")
+            {
+                return Err("Nom réservé non autorisé dans les exceptions anti-rebinding.".into());
+            }
+            clean_private.push(d);
+        }
+        clean_private.sort();
+        clean_private.dedup();
+        self.private_domains = clean_private;
+
+        if self.forward_zones.len() > 32 {
+            return Err("32 redirections par domaine au maximum.".into());
+        }
+        let mut fwd_domains = BTreeSet::new();
+        for fwd in &mut self.forward_zones {
+            fwd.domain = fwd.domain.trim().trim_matches('.').to_ascii_lowercase();
+            let valid_domain = if fwd.domain.contains('.') {
+                crate::filtering::domain(&fwd.domain).is_ok()
+            } else {
+                label(&fwd.domain)
+                    && ![
+                        "local",
+                        "localhost",
+                        "onion",
+                        "alt",
+                        "arpa",
+                        "invalid",
+                        "com",
+                        "net",
+                        "org",
+                        "fr",
+                        "eu",
+                        "io",
+                        "dev",
+                        "app",
+                    ]
+                    .contains(&fwd.domain.as_str())
+            };
+            if !valid_domain
+                || fwd.domain == "dns-personnel.test"
+                || fwd.domain.ends_with(".dns-personnel.test")
+            {
+                return Err("Domaine de redirection invalide.".into());
+            }
+            if !fwd_domains.insert(fwd.domain.clone()) {
+                return Err("Domaine de redirection en double.".into());
+            }
+            if fwd.servers.is_empty() || fwd.servers.len() > 4 {
+                return Err("Indiquez entre 1 et 4 adresses IP de serveur DNS.".into());
+            }
+            let mut uniq_servers = BTreeSet::new();
+            for ip in &fwd.servers {
+                if ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_multicast()
+                    || *ip == IpAddr::V4(Ipv4Addr::BROADCAST)
+                {
+                    return Err("Adresse IP de serveur DNS cible invalide.".into());
+                }
+                uniq_servers.insert(*ip);
+            }
+            fwd.servers = uniq_servers.into_iter().collect();
+            if let Some(net) = &mut fwd.network_id {
+                let trimmed = net.trim().to_owned();
+                if trimmed.is_empty() {
+                    fwd.network_id = None;
+                } else if trimmed.len() > 128
+                    || trimmed.bytes().any(|b| b < 32 || b >= 127)
+                {
+                    return Err("Identifiant de réseau invalide.".into());
+                } else {
+                    *net = trimmed;
+                }
+            }
         }
         Ok(self)
     }
@@ -220,6 +348,14 @@ pub struct Lan {
     pub address: Ipv4Addr,
     pub network: String,
 }
+/// Stable, privacy-preserving identifier for the active private network(s),
+/// derived solely from local RFC1918 subnet CIDRs (never SSIDs or MACs).
+pub fn current_network_id(lans: &[Lan]) -> Option<String> {
+    let mut nets: Vec<&str> = lans.iter().map(|l| l.network.as_str()).collect();
+    nets.sort_unstable();
+    nets.dedup();
+    (!nets.is_empty()).then(|| nets.join(","))
+}
 pub fn lan_network(ip: Ipv4Addr, mask: Ipv4Addr) -> Option<String> {
     let bits = u32::from(mask);
     let prefix = bits.leading_ones();
@@ -285,6 +421,56 @@ pub fn lan() -> Vec<Lan> {
 pub fn lan() -> Vec<Lan> {
     crate::os::lan()
 }
+/// Whether `unbound-control list_forwards` matches exactly the expected root
+/// forwarder (if any) plus the active user-configured conditional forward zones.
+pub fn forwards_match_listing(
+    listing: &str,
+    expected_root: Option<&crate::encrypted_fallback::Upstream>,
+    expected_zones: &[ForwardZone],
+) -> bool {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut want: BTreeMap<String, BTreeSet<std::net::IpAddr>> = BTreeMap::new();
+    if let Some(upstream) = expected_root {
+        want.insert(
+            ".".into(),
+            upstream.addresses.iter().map(|ip| ip.to_canonical()).collect(),
+        );
+    }
+    for zone in expected_zones {
+        want.insert(
+            format!("{}.", zone.domain.trim_end_matches('.').to_ascii_lowercase()),
+            zone.servers.iter().map(|ip| ip.to_canonical()).collect(),
+        );
+    }
+    let mut seen: BTreeMap<String, BTreeSet<std::net::IpAddr>> = BTreeMap::new();
+    for line in listing.lines().filter(|l| !l.trim().is_empty()) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() < 4 || fields[1] != "IN" || fields[2] != "forward" {
+            return false;
+        }
+        let zone = fields[0].to_ascii_lowercase();
+        let addr_fields = if zone != "." && fields.get(3) == Some(&"+i") {
+            &fields[4..]
+        } else {
+            &fields[3..]
+        };
+        if addr_fields.is_empty() {
+            return false;
+        }
+        let Some(addrs) = addr_fields
+            .iter()
+            .map(|f| f.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()))
+            .collect::<Option<BTreeSet<_>>>()
+        else {
+            return false;
+        };
+        if seen.insert(zone, addrs).is_some() {
+            return false;
+        }
+    }
+    seen == want
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +755,115 @@ mod tests {
         assert!(load_stored("not-json", "not json").is_err());
         assert!(load_stored("not-an-object", "7").is_err());
         assert!(load_stored("null", "null").is_err());
+    }
+    #[test]
+    fn validates_private_domains_and_network_scoped_forward_zones() {
+        let paths = Paths {
+            project: "/unused".into(),
+            state: "/unused".into(),
+        };
+        let mut p = Preferences::default();
+        p.private_domains = vec!["Plex.Direct.".into(), "plex.direct".into()];
+        p.forward_zones = vec![
+            ForwardZone {
+                domain: "intra.example.org.".into(),
+                servers: vec!["10.8.0.1".parse().unwrap()],
+                network_id: Some("192.168.1.0/24".into()),
+            },
+            ForwardZone {
+                domain: "lan".into(),
+                servers: vec!["192.168.1.1".parse().unwrap()],
+                network_id: None,
+            },
+        ];
+        let v = p.validate(&paths).unwrap();
+        assert_eq!(v.private_domains, vec!["plex.direct"]);
+        assert_eq!(v.forward_zones[0].domain, "intra.example.org");
+        assert_eq!(v.renderable_forward_zones(&paths, Some("192.168.1.0/24")).len(), 2);
+        assert_eq!(v.renderable_forward_zones(&paths, Some("10.0.0.0/24")).len(), 1);
+        assert_eq!(v.renderable_forward_zones(&paths, None).len(), 1);
+
+        // Bare TLDs rejected in private_domains and forward_zones; loopback rejected as forward server
+        let bad_priv = Preferences {
+            private_domains: vec!["com".into()],
+            ..Default::default()
+        };
+        assert!(bad_priv.validate(&paths).is_err());
+        let bad_fwd_tld = Preferences {
+            forward_zones: vec![ForwardZone {
+                domain: "com".into(),
+                servers: vec!["192.168.1.1".parse().unwrap()],
+                network_id: None,
+            }],
+            ..Default::default()
+        };
+        assert!(bad_fwd_tld.validate(&paths).is_err());
+        let bad_fwd_loop = Preferences {
+            forward_zones: vec![ForwardZone {
+                domain: "intra.example.org".into(),
+                servers: vec!["127.0.0.1".parse().unwrap()],
+                network_id: None,
+            }],
+            ..Default::default()
+        };
+        assert!(bad_fwd_loop.validate(&paths).is_err());
+    }
+
+    #[test]
+    fn forwards_match_listing_checks_root_and_conditional_zones_strictly() {
+        let quad9 = crate::encrypted_fallback::presets()
+            .into_iter()
+            .find(|p| p.label == "Quad9")
+            .unwrap();
+        let corp = ForwardZone {
+            domain: "corp.lan".into(),
+            servers: vec!["192.0.2.53".parse().unwrap(), "192.0.2.54".parse().unwrap()],
+            network_id: None,
+        };
+        assert!(forwards_match_listing("", None, &[]));
+        assert!(forwards_match_listing(
+            "corp.lan. IN forward +i 192.0.2.54 192.0.2.53\n",
+            None,
+            std::slice::from_ref(&corp),
+        ));
+        assert!(!forwards_match_listing(
+            ". IN forward +i 9.9.9.10 149.112.112.10\n",
+            Some(&quad9),
+            &[],
+        ));
+        assert!(!forwards_match_listing(
+            "corp.lan. IN forward 192.0.2.53\n",
+            None,
+            std::slice::from_ref(&corp),
+        ));
+        assert!(!forwards_match_listing(
+            "corp.lan. IN forward 192.0.2.53 192.0.2.54\n. IN forward 1.1.1.1\n",
+            None,
+            std::slice::from_ref(&corp),
+        ));
+        assert!(!forwards_match_listing(
+            "corp.lan. IN forward 192.0.2.53 192.0.2.54\nevil.test. IN forward 1.1.1.1\n",
+            None,
+            std::slice::from_ref(&corp),
+        ));
+        let root_line = format!(
+            ". IN forward {}\n",
+            quad9
+                .addresses
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert!(forwards_match_listing(
+            &format!("{root_line}corp.lan. IN forward 192.0.2.53 192.0.2.54\n"),
+            Some(&quad9),
+            std::slice::from_ref(&corp),
+        ));
+        assert!(!forwards_match_listing(
+            &root_line,
+            Some(&quad9),
+            std::slice::from_ref(&corp),
+        ));
     }
 }

@@ -56,7 +56,21 @@ impl Inspector {
     pub fn refresh(&mut self, paths: &Paths) {
         self.poll(|| {
             let paths = paths.clone();
-            move || os::network(&paths, "inspect")
+            move || {
+                let mut result = os::network(&paths, "inspect")?;
+                if result
+                    .get("route")
+                    .and_then(|r| r.get("local_default"))
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                {
+                    let reaches = crate::runtime::system_test();
+                    if let Some(route) = result.get_mut("route").and_then(Value::as_object_mut) {
+                        route.insert("system_reaches_app".into(), json!(reaches));
+                    }
+                }
+                Ok(result)
+            }
         });
     }
 

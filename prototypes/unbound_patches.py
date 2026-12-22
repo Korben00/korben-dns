@@ -24,7 +24,7 @@ def records(package='unbound', folder=PATCHES):
     if not entries:
         raise RuntimeError('Reviewed Unbound patches are required')
     for entry in entries:
-        if entry.get('version') != '1.26.2':
+        if entry.get('version') != '1.26.3':
             raise RuntimeError('Unexpected Unbound patch source version')
         name, target = Path(entry['filename']), Path(entry['target'])
         if name.name != str(name) or target.is_absolute() or '..' in target.parts:

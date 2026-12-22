@@ -20,7 +20,7 @@ class PatchTests(unittest.TestCase):
         patch.write_text('--- a/worker.c\n+++ b/worker.c\n@@ -1 +1 @@\n-before\n+after\n')
         after = self.root / 'after'
         after.write_text('after\n')
-        self.entry = dict(version='1.26.2', filename=patch.name,
+        self.entry = dict(version='1.26.3', filename=patch.name,
                           patch_sha256=patches.digest(patch), target='worker.c',
                           before_sha256=patches.digest(self.source / 'worker.c'),
                           after_sha256=patches.digest(after))
@@ -66,7 +66,7 @@ class PatchTests(unittest.TestCase):
             patches.apply('unbound', self.source, self.folder)
 
     def test_no_path_escape_or_new_upstream_accepted(self):
-        for key, value in [('target', '../worker.c'), ('filename', '../worker.patch'), ('version', '1.26.3')]:
+        for key, value in [('target', '../worker.c'), ('filename', '../worker.patch'), ('version', '1.26.4')]:
             original = self.entry[key]
             self.entry[key] = value
             self.save()

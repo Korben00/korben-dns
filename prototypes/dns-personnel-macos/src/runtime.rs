@@ -39,8 +39,8 @@ pub fn tools(paths: &Paths) -> Result<()> {
         }
     }
     let version = capture(Command::new(paths.unbound()).arg("-V"), paths, 5)?;
-    if !version.starts_with("Version 1.26.2\n") {
-        return Err("Ce prototype exige la version privée et revue Unbound 1.26.2.".into());
+    if !version.starts_with("Version 1.26.3\n") {
+        return Err("Ce prototype exige la version privée et revue Unbound 1.26.3.".into());
     }
     Ok(())
 }
@@ -65,9 +65,9 @@ pub fn control(paths: &Paths, command: &[&str]) -> Result<String> {
             .args(command),
         paths,
         if command.first() == Some(&"fast_reload") {
-            8
+            25
         } else {
-            3
+            6
         },
     )
     .map_err(|error| {
@@ -186,6 +186,18 @@ impl From<String> for PolicyReloadError {
     fn from(error: String) -> Self { Self::Deferred(error) }
 }
 
+pub(crate) fn reapply_runtime_overrides(paths: &Paths) {
+    if crate::filtering::is_paused() {
+        for zone in crate::filtering::PAUSE_RPZ_ZONES {
+            let _ = control(paths, &["rpz_disable", zone]);
+        }
+    }
+    for domain in crate::dnssec_exceptions::active_domains() {
+        let fqdn = format!("{domain}.");
+        let _ = control(paths, &["insecure_add", &fqdn]);
+    }
+}
+
 fn reload_policy(
     paths: &Paths,
     port: u16,
@@ -198,7 +210,11 @@ fn reload_policy(
     prepared.publish(paths)?;
     readiness_heartbeat(paths);
     match crate::filtering::reload(paths, previous) {
-        Ok(()) => { prepared.finish(); Ok(()) }
+        Ok(()) => {
+            reapply_runtime_overrides(paths);
+            prepared.finish();
+            Ok(())
+        }
         Err(error) => {
             prepared.restore().map_err(|rollback| PolicyReloadError::Unconfirmed(format!("{error} · restauration de la politique impossible : {rollback}")))?;
             // A helper can time out after a reload applied. Reinstall the
@@ -485,7 +501,10 @@ pub fn guard(paths: &Paths, parent: i32, daemon: bool) -> Result<()> {
                     end -= 1;
                 }
                 let line = &line[..end];
-                if line.contains(" query: ") || line.contains(" reply: ") {
+                if line.contains(" query: ")
+                    || line.contains(" reply: ")
+                    || line.contains(" rpz: applied ")
+                {
                     if let Some(ref s) = socket {
                         let _ = s.send_to(line.as_bytes(), &event_path);
                     }
@@ -555,12 +574,12 @@ pub fn guard(paths: &Paths, parent: i32, daemon: bool) -> Result<()> {
                 observed_heartbeat = Some(status.updated_at);
                 last_progress = Instant::now();
             }
-            if last_progress.elapsed() > Duration::from_secs(15) {
+            if last_progress.elapsed() > Duration::from_secs(40) {
                 reason = "Contrôleur sans activité";
                 break;
             }
-        } else if started.elapsed() > Duration::from_secs(15)
-            && last_progress.elapsed() > Duration::from_secs(15)
+        } else if started.elapsed() > Duration::from_secs(40)
+            && last_progress.elapsed() > Duration::from_secs(40)
         {
             reason = "État du contrôleur absent";
             break;
@@ -742,6 +761,7 @@ fn reload_root(
     readiness_heartbeat(paths);
     config_apply(paths, port, root.map(|(zone, _)| zone), blocked, doh_port).map_err(NotReady::Preparation)?;
     control_retry(paths, &["fast_reload"]).map_err(NotReady::Failed)?;
+    reapply_runtime_overrides(paths);
     control_retry(paths, &["flush_zone", "."]).map_err(NotReady::Failed)?;
     readiness_heartbeat(paths);
     ready_checked(paths, port, root.map(|(_, serial)| serial))
@@ -800,27 +820,31 @@ fn expected_forward(paths: &Paths) -> Option<crate::encrypted_fallback::Upstream
 }
 
 /// Whether `list_forwards` shows exactly `expected`: one root forward to its
-/// addresses, in any order, or nothing. Unbound 1.26.2 prints neither the
+/// addresses, in any order, or nothing. Unbound 1.26.3 prints neither the
 /// port nor the TLS name there, so only the addresses can be compared.
+#[cfg(test)]
 fn forwards_match(listing: &str, expected: Option<&crate::encrypted_fallback::Upstream>) -> bool {
-    use std::collections::BTreeSet;
-    let lines: Vec<_> = listing.lines().filter(|line| !line.trim().is_empty()).collect();
-    let Some(upstream) = expected else {
-        return lines.is_empty();
-    };
-    let [line] = lines[..] else {
-        return false;
-    };
-    let fields: Vec<_> = line.split_whitespace().collect();
-    if fields.len() < 4 || fields[..3] != [".", "IN", "forward"] {
-        return false;
-    }
-    let listed: Option<BTreeSet<std::net::IpAddr>> = fields[3..]
-        .iter()
-        .map(|field| field.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical()))
-        .collect();
-    let wanted: BTreeSet<_> = upstream.addresses.iter().map(|ip| ip.to_canonical()).collect();
-    listed == Some(wanted)
+    crate::preferences::forwards_match_listing(listing, expected, &[])
+}
+
+pub(crate) fn forwards_match_for_paths(
+    paths: &Paths,
+    listing: &str,
+    expected: Option<&crate::encrypted_fallback::Upstream>,
+) -> bool {
+    let conditional: Vec<crate::preferences::ForwardZone> = crate::preferences::load(paths)
+        .ok()
+        .map(|prefs| {
+            let lans = crate::preferences::lan();
+            let current_net = crate::preferences::current_network_id(&lans);
+            prefs
+                .renderable_forward_zones(paths, current_net.as_deref())
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::preferences::forwards_match_listing(listing, expected, &conditional)
 }
 
 const UNCONFIRMED: &str = "Unbound n’a pas confirmé une racine validée";
@@ -871,7 +895,7 @@ fn ready_within(paths: &Paths, port: u16, serial: Option<u32>, wait: Duration) -
             readiness_heartbeat(paths);
             let forwards = control(paths, &["list_forwards"])?;
             let forward = expected_forward(paths);
-            if !forwards_match(&forwards, forward.as_ref()) {
+            if !forwards_match_for_paths(paths, &forwards, forward.as_ref()) {
                 return Err(UNEXPECTED_FORWARDER.into());
             }
             readiness_heartbeat(paths);
@@ -1087,6 +1111,8 @@ pub(crate) fn serve_with_guard(
         } else {
             None
         },
+        filters_paused_until: crate::filtering::paused_until(),
+        dnssec_exceptions: crate::dnssec_exceptions::list(),
     };
     // Acquire the explicit localhost PortGuard (fail-closed SERVFAIL/RST) BEFORE
     // pointing macOS DNS at localhost (claim_relay) and BEFORE launching Unbound.
@@ -1418,7 +1444,12 @@ pub(crate) fn serve_with_guard(
             if time >= next_lan_check {
                 next_lan_check = time + 10;
                 let interfaces = crate::preferences::lan();
-                if prefs.share_lan && interfaces != last_lan {
+                let lan_changed = interfaces != last_lan;
+                let net_changed = crate::preferences::current_network_id(&interfaces)
+                    != crate::preferences::current_network_id(&last_lan);
+                if (prefs.share_lan && lan_changed)
+                    || (!prefs.forward_zones.is_empty() && net_changed)
+                {
                     repair.request();
                 }
                 last_lan = interfaces;
@@ -1549,6 +1580,20 @@ pub(crate) fn serve_with_guard(
                 }
             }
             crate::activity::prune();
+            if value.running {
+                if crate::filtering::take_expired_pause() {
+                    for zone in crate::filtering::PAUSE_RPZ_ZONES {
+                        let _ = control(paths, &["rpz_enable", zone]);
+                    }
+                }
+                for expired in crate::dnssec_exceptions::take_expired() {
+                    let fqdn = format!("{expired}.");
+                    let _ = control(paths, &["insecure_remove", &fqdn]);
+                    let _ = control(paths, &["flush_zone", &fqdn]);
+                }
+            }
+            value.filters_paused_until = crate::filtering::paused_until();
+            value.dnssec_exceptions = crate::dnssec_exceptions::list();
             if root_task.is_none() && time >= next_refresh {
                 let task_paths = paths.clone();
                 let previous = active.meta.clone();
@@ -2400,7 +2445,7 @@ mod extra_tests {
     #[test]
     fn readiness_accepts_exactly_the_forward_the_mode_shows() {
         let quad9 = crate::encrypted_fallback::presets().remove(0);
-        // As Unbound 1.26.2 lists it: forward_add reverses the order.
+        // As Unbound 1.26.3 lists it: forward_add reverses the order.
         for listing in [". IN forward 149.112.112.10 9.9.9.10\n", ". IN forward 9.9.9.10 149.112.112.10\n"] {
             assert!(forwards_match(listing, Some(&quad9)));
             assert!(!forwards_match(listing, None), "direct and network modes have no forward");
