@@ -275,30 +275,74 @@ async fn check_updates(app: tauri::AppHandle) -> Result<Value> {
     })
     .await
 }
-/// Waits for a StatusNotifier host, the D-Bus service that displays tray icons
-/// on Linux desktops. GNOME has none without an extension, and at login the
-/// shell can register its host shortly after autostart applications begin.
+/// Returns true when a StatusNotifier watcher is owned on the session bus and
+/// reports a registered host (e.g. xfce4-panel Status Tray, Plasma, AppIndicator).
+/// Creating a libayatana-appindicator tray icon before the watcher/host is ready
+/// at session login triggers its legacy GtkStatusIcon fallback, leaving duplicate
+/// icons in XFCE's Status Tray plugin once the panel finishes starting.
 #[cfg(target_os = "linux")]
-fn tray_host_appears(timeout: std::time::Duration) -> bool {
-    use zbus::{blocking::fdo::DBusProxy, names::BusName};
-    let Ok(connection) = zbus::blocking::Connection::session() else {
-        return false;
+fn tray_host_ready_on(connection: &zbus::blocking::Connection) -> bool {
+    use zbus::{
+        blocking::fdo::{DBusProxy, PropertiesProxy},
+        names::{BusName, InterfaceName},
     };
-    let Ok(proxy) = DBusProxy::new(&connection) else {
+    let Ok(proxy) = DBusProxy::new(connection) else {
         return false;
     };
     let Ok(name) = BusName::try_from("org.kde.StatusNotifierWatcher") else {
         return false;
     };
+    if !proxy.name_has_owner(name).unwrap_or(false) {
+        return false;
+    }
+    let Ok(props) = PropertiesProxy::new(
+        connection,
+        "org.kde.StatusNotifierWatcher",
+        "/StatusNotifierWatcher",
+    ) else {
+        return true;
+    };
+    let Ok(iface) = InterfaceName::try_from("org.kde.StatusNotifierWatcher") else {
+        return true;
+    };
+    match props.get(iface, "IsStatusNotifierHostRegistered") {
+        Ok(value) => bool::try_from(value).unwrap_or(true),
+        Err(_) => true,
+    }
+}
+#[cfg(target_os = "linux")]
+fn tray_host_ready_now() -> bool {
+    zbus::blocking::Connection::session()
+        .map(|connection| tray_host_ready_on(&connection))
+        .unwrap_or(false)
+}
+/// Waits for a StatusNotifier host, the D-Bus service that displays tray icons
+/// on Linux desktops. GNOME has none without an extension, and at login the
+/// shell can register its host shortly after autostart applications begin.
+#[cfg(target_os = "linux")]
+fn tray_host_appears(timeout: std::time::Duration) -> bool {
+    let Ok(connection) = zbus::blocking::Connection::session() else {
+        return false;
+    };
     let deadline = std::time::Instant::now() + timeout;
+    let mut waited = false;
     loop {
-        if proxy.name_has_owner(name.clone()).unwrap_or(false) {
+        if QUITTING.load(Ordering::Acquire) {
+            return false;
+        }
+        if tray_host_ready_on(&connection) {
+            if waited {
+                // Give a freshly-started panel a moment to wire its SNI host
+                // before libayatana-appindicator registers our item.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
             return true;
         }
         if std::time::Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        waited = true;
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 use tauri_plugin_dialog::DialogExt;
@@ -808,6 +852,186 @@ fn show(app: &tauri::AppHandle, settings: bool) {
         let _ = w.emit("navigate", if settings { "general" } else { "home" });
     }
 }
+fn install_tray(app: &tauri::AppHandle) -> Result<()> {
+    if app.tray_by_id("korben-dns").is_some() {
+        return Ok(());
+    }
+    let fr = os::french(&os::current_language());
+    let status_item = MenuItem::with_id(app, "status", "● KORBEN DNS", false, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let sep1 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let open = MenuItem::with_id(
+        app,
+        "open",
+        if fr {
+            "Ouvrir KORBEN DNS"
+        } else {
+            "Open KORBEN DNS"
+        },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let settings = MenuItem::with_id(
+        app,
+        "settings",
+        if fr { "Réglages…" } else { "Settings…" },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let on = MenuItem::with_id(
+        app,
+        "on",
+        if fr { "Activer le DNS" } else { "Enable DNS" },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let off = MenuItem::with_id(
+        app,
+        "off",
+        if fr {
+            "Désactiver le DNS"
+        } else {
+            "Disable DNS"
+        },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let pause_5 =
+        MenuItem::with_id(app, "pause-5", "5 min", true, None::<&str>).map_err(|e| e.to_string())?;
+    let pause_15 = MenuItem::with_id(app, "pause-15", "15 min", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let pause_60 = MenuItem::with_id(
+        app,
+        "pause-60",
+        if fr { "1 heure" } else { "1 hour" },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let pause_sub = Submenu::with_id_and_items(
+        app,
+        "pause-filters",
+        if fr {
+            "Suspendre les filtres"
+        } else {
+            "Pause filters"
+        },
+        false,
+        &[&pause_5, &pause_15, &pause_60],
+    )
+    .map_err(|e| e.to_string())?;
+    let resume_filters_item = MenuItem::with_id(
+        app,
+        "resume-filters",
+        if fr {
+            "Reprendre les filtres"
+        } else {
+            "Resume filters"
+        },
+        false,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let sep3 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let exit = MenuItem::with_id(
+        app,
+        "quit",
+        if fr {
+            "Quitter KORBEN DNS"
+        } else {
+            "Quit KORBEN DNS"
+        },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &status_item,
+            &sep1,
+            &open,
+            &settings,
+            &on,
+            &off,
+            &sep2,
+            &pause_sub,
+            &resume_filters_item,
+            &sep3,
+            &exit,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    app.manage(TrayControls {
+        fr,
+        status_item,
+        enable_item: on,
+        disable_item: off,
+        pause_sub,
+        resume_filters_item,
+        last_visual: std::sync::Mutex::new(None),
+    });
+    let mut tray = TrayIconBuilder::with_id("korben-dns")
+        .menu(&menu)
+        .tooltip("KORBEN DNS")
+        .show_menu_on_left_click(false);
+    if let Ok(icon) = Image::from_bytes(TRAY_ICON_OFF) {
+        tray = tray.icon(icon);
+    } else if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.on_menu_event(|app, event| match event.id.as_ref() {
+        "open" => show(app, false),
+        "settings" => show(app, true),
+        "quit" => request_quit(app),
+        "pause-5" | "pause-15" | "pause-60" | "resume-filters" => {
+            let secs = match event.id.as_ref() {
+                "pause-5" => 300,
+                "pause-15" => 900,
+                "pause-60" => 3600,
+                _ => 0,
+            };
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = pause_filters(handle, secs).await;
+            });
+        }
+        "on" | "off" => {
+            show(app, false);
+            let enabled = event.id.as_ref() == "on";
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = handle.emit("power-intent", enabled);
+                let result = power(handle.clone(), enabled).await;
+                let _ = handle.emit(
+                    "power-result",
+                    json!({"ok":result.is_ok(),"error":result.err()}),
+                );
+            });
+        }
+        _ => {}
+    })
+    .on_tray_icon_event(|tray, event| {
+        if matches!(
+            event,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+        ) {
+            show(tray.app_handle(), false);
+        }
+    })
+    .build(app)
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
 fn main() {
     #[cfg(target_os = "linux")]
     if is_wayland() && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
@@ -860,178 +1084,6 @@ fn main() {
         .setup(|app| {
             #[cfg(not(target_os = "linux"))]
             let _ = resize(app.handle().clone(), false);
-            let fr = os::french(&os::current_language());
-            let status_item = MenuItem::with_id(
-                app,
-                "status",
-                if fr {
-                    "● KORBEN DNS"
-                } else {
-                    "● KORBEN DNS"
-                },
-                false,
-                None::<&str>,
-            )?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let open = MenuItem::with_id(
-                app,
-                "open",
-                if fr {
-                    "Ouvrir KORBEN DNS"
-                } else {
-                    "Open KORBEN DNS"
-                },
-                true,
-                None::<&str>,
-            )?;
-            let settings = MenuItem::with_id(
-                app,
-                "settings",
-                if fr { "Réglages…" } else { "Settings…" },
-                true,
-                None::<&str>,
-            )?;
-            let on = MenuItem::with_id(
-                app,
-                "on",
-                if fr { "Activer le DNS" } else { "Enable DNS" },
-                true,
-                None::<&str>,
-            )?;
-            let off = MenuItem::with_id(
-                app,
-                "off",
-                if fr {
-                    "Désactiver le DNS"
-                } else {
-                    "Disable DNS"
-                },
-                true,
-                None::<&str>,
-            )?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
-            let pause_5 = MenuItem::with_id(app, "pause-5", "5 min", true, None::<&str>)?;
-            let pause_15 = MenuItem::with_id(app, "pause-15", "15 min", true, None::<&str>)?;
-            let pause_60 = MenuItem::with_id(
-                app,
-                "pause-60",
-                if fr { "1 heure" } else { "1 hour" },
-                true,
-                None::<&str>,
-            )?;
-            let pause_sub = Submenu::with_id_and_items(
-                app,
-                "pause-filters",
-                if fr {
-                    "Suspendre les filtres"
-                } else {
-                    "Pause filters"
-                },
-                false,
-                &[&pause_5, &pause_15, &pause_60],
-            )?;
-            let resume_filters_item = MenuItem::with_id(
-                app,
-                "resume-filters",
-                if fr {
-                    "Reprendre les filtres"
-                } else {
-                    "Resume filters"
-                },
-                false,
-                None::<&str>,
-            )?;
-            let sep3 = PredefinedMenuItem::separator(app)?;
-            let exit = MenuItem::with_id(
-                app,
-                "quit",
-                if fr {
-                    "Quitter KORBEN DNS"
-                } else {
-                    "Quit KORBEN DNS"
-                },
-                true,
-                None::<&str>,
-            )?;
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &status_item,
-                    &sep1,
-                    &open,
-                    &settings,
-                    &on,
-                    &off,
-                    &sep2,
-                    &pause_sub,
-                    &resume_filters_item,
-                    &sep3,
-                    &exit,
-                ],
-            )?;
-            app.manage(TrayControls {
-                fr,
-                status_item,
-                enable_item: on,
-                disable_item: off,
-                pause_sub,
-                resume_filters_item,
-                last_visual: std::sync::Mutex::new(None),
-            });
-            let mut tray = TrayIconBuilder::with_id("korben-dns")
-                .menu(&menu)
-                .tooltip("KORBEN DNS")
-                .show_menu_on_left_click(false);
-            if let Ok(icon) = Image::from_bytes(TRAY_ICON_OFF) {
-                tray = tray.icon(icon);
-            } else if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            let tray_result = tray
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => show(app, false),
-                    "settings" => show(app, true),
-                    "quit" => request_quit(app),
-                    "pause-5" | "pause-15" | "pause-60" | "resume-filters" => {
-                        let secs = match event.id.as_ref() {
-                            "pause-5" => 300,
-                            "pause-15" => 900,
-                            "pause-60" => 3600,
-                            _ => 0,
-                        };
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = pause_filters(handle, secs).await;
-                        });
-                    }
-                    "on" | "off" => {
-                        show(app, false);
-                        let enabled = event.id.as_ref() == "on";
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = handle.emit("power-intent", enabled);
-                            let result = power(handle.clone(), enabled).await;
-                            let _ = handle.emit(
-                                "power-result",
-                                json!({"ok":result.is_ok(),"error":result.err()}),
-                            );
-                        });
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if matches!(
-                        event,
-                        TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        }
-                    ) {
-                        show(tray.app_handle(), false);
-                    }
-                })
-                .build(app);
             // Keep the tray icon and menu state in sync even while the window stays hidden.
             {
                 let handle = app.handle().clone();
@@ -1040,32 +1092,59 @@ fn main() {
                         if QUITTING.load(Ordering::Acquire) {
                             break;
                         }
-                        let view = snapshot_sync(&handle);
-                        update_tray_from_snapshot(&handle, &view);
+                        let _ = snapshot_sync(&handle);
                         std::thread::sleep(std::time::Duration::from_secs(3));
                     }
                 });
             }
             // A launch at login stays in the tray unless the user asked for the
             // window or no tray icon can be shown.
-            if tray_result.is_err()
-                || !std::env::args().any(|v| v == "--background")
-                || window_at_login(app.handle())
+            let background = std::env::args().any(|v| v == "--background");
+            let open_window_now = !background || window_at_login(app.handle());
+            #[cfg(not(target_os = "linux"))]
             {
-                show(app.handle(), false);
-                #[cfg(target_os = "linux")]
-                let _ = resize(app.handle().clone(), false);
-            } else {
-                // GNOME and other Linux shells may have no StatusNotifier host. The
-                // window then remains the only way into the app, so it opens.
-                #[cfg(target_os = "linux")]
-                {
+                let tray_result = install_tray(app.handle());
+                if tray_result.is_err() || open_window_now {
+                    show(app.handle(), false);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if tray_host_ready_now() {
+                    let tray_result = install_tray(app.handle());
+                    if tray_result.is_err() || open_window_now {
+                        show(app.handle(), false);
+                        let _ = resize(app.handle().clone(), false);
+                    }
+                } else {
+                    if open_window_now {
+                        show(app.handle(), false);
+                        let _ = resize(app.handle().clone(), false);
+                    }
+                    // Defer tray creation until the desktop's StatusNotifier host is
+                    // ready on D-Bus so libayatana-appindicator never spawns a legacy
+                    // GtkStatusIcon fallback alongside the SNI item (duplicate tray
+                    // icon on XFCE session reopen).
                     let handle = app.handle().clone();
                     std::thread::spawn(move || {
-                        if !tray_host_appears(std::time::Duration::from_secs(10)) {
-                            show(&handle, false);
-                            let _ = resize(handle.clone(), false);
+                        let host_ready = tray_host_appears(std::time::Duration::from_secs(10));
+                        if QUITTING.load(Ordering::Acquire) {
+                            return;
                         }
+                        let main_handle = handle.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            let tray_result = install_tray(&main_handle);
+                            if tray_result.is_ok() {
+                                let refresh_handle = main_handle.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    let _ = snapshot_sync(&refresh_handle);
+                                });
+                            }
+                            if (!host_ready || tray_result.is_err()) && !open_window_now {
+                                show(&main_handle, false);
+                                let _ = resize(main_handle.clone(), false);
+                            }
+                        });
                     });
                 }
             }

@@ -1,5 +1,14 @@
 # KORBEN DNS — validation
 
+## Sortie multi-OS 0.8.36 — macOS build 54 (Apple Silicon & Intel), Windows x64 et Linux x86-64/ARM64
+
+Correctif ciblé sur Linux pour éviter le doublon d’icône dans la zone de notification à la réouverture de session XFCE :
+
+- **Linux (`src-tauri/src/main.rs`)** : sur Linux, la création de l’icône `AppIndicator` est désormais différée tant que `org.kde.StatusNotifierWatcher` n’est pas présent sur le bus de session avec `IsStatusNotifierHostRegistered == true` (avec temporisation de stabilisation de 300 ms et création idempotente sur le thread principal GTK). En lancement manuel dans une session déjà ouverte, l’icône est créée immédiatement ; en l’absence d’hôte StatusNotifier au bout de 10 s (ex. GNOME sans extension AppIndicator), l’icône est créée et la fenêtre s’ouvre.
+- **Vérification en direct (Debian 13 + `xfce4-panel 4.20.4`)** : démarrage de `korben-dns-desktop --background` 500 ms avant `xfce4-panel` — avant : doublon `known-items` + `known-legacy-items` avec socket XEmbed dans `wrapper-2.0` ; après : unique entrée StatusNotifier (`known-items`), aucun `known-legacy-items` ni socket XEmbed.
+- **Tests** : 55/55 Node UI, compilation Linux arm64 et `cargo check` Windows x64 sans avertissement, `korben_dns_version.py --check`, `release.py` simulation + publication des 7 installateurs 0.8.36.
+- **Non exécutés** : macOS Intel (compilé, signé, notarisé sans Rosetta), Windows (code identique à 0.8.34/0.8.35, `cargo check` OK, version synchronisée à 0.8.36).
+
 ## Sortie multi-OS 0.8.35 — macOS build 53 (Apple Silicon & Intel), Windows x64 et Linux x86-64/ARM64
 
 Correctif ciblé pour la vérification de mise à jour signée Ed25519 sur macOS :
