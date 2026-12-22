@@ -1,5 +1,23 @@
 # KORBEN DNS — validation
 
+## Sortie multi-OS 0.8.35 — macOS build 53 (Apple Silicon & Intel), Windows x64 et Linux x86-64/ARM64
+
+Correctif ciblé pour la vérification de mise à jour signée Ed25519 sur macOS :
+
+- **macOS (`DNSPersonnelApp.swift`)** : remplacement de l’appel à `/usr/bin/openssl`
+  (LibreSSL 3.3.6 sur macOS, sans support `-rawin` pour Ed25519) par une
+  vérification native **Apple CryptoKit** (`Curve25519.Signing.PublicKey`,
+  session `URLSession` éphémère sans cookies ni redirections, clé publique
+  épinglée).
+- **Vérification en direct (`KORBEN DNS.app` 0.8.35 signé/notarisé)** :
+  `--update-check` contre `https://dns.korben.info/downloads/latest.json` et
+  `latest.json.sig` réussit (`ok: true`, `latest_version: "0.8.34"`,
+  `tampered_rejected: true`).
+- **Tests** : 55/55 Node UI, `korben_dns_version.py --check`, `release.py`
+  simulation + publication des 7 installateurs 0.8.35.
+- **Non exécutés** : macOS Intel (compilé, signé, notarisé sans Rosetta), Linux
+  et Windows (code identique à 0.8.34, version synchronisée à 0.8.35).
+
 ## Sortie multi-OS 0.8.34 — macOS build 52 (Apple Silicon & Intel), Windows x64 et Linux x86-64/ARM64
 
 Mise à jour de sécurité du moteur vers **Unbound 1.26.3** (NLnet Labs,

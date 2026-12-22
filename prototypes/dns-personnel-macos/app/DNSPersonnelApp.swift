@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 import Darwin
 import Security
@@ -42,7 +43,7 @@ struct ForwardZone: Codable, Hashable {
     var servers: [String]
     var network_id: String? = nil
 }
-struct UpdateCheckResult: Decodable, Equatable {
+struct UpdateCheckResult: Codable, Equatable {
     let current_version: String
     let latest_version: String
     let available: Bool
@@ -52,6 +53,121 @@ struct UpdateCheckResult: Decodable, Equatable {
     let notes_fr: [String]
     let notes_en: [String]
     let checked_at: UInt64
+}
+
+enum SignedUpdateChecker {
+    static let manifestURL = URL(string: "https://dns.korben.info/downloads/latest.json")!
+    static let signatureURL = URL(string: "https://dns.korben.info/downloads/latest.json.sig")!
+    // Raw 32-byte Ed25519 public key matching SPKI MCowBQYDK2VwAyEA42qW1XVEsu4jQMzq6IL9DM7MyaiaMaqZLVJWzJWgpB8=
+    static let pinnedPublicKeyBase64 = "42qW1XVEsu4jQMzq6IL9DM7MyaiaMaqZLVJWzJWgpB8="
+    private static let maxManifestBytes = 32 * 1024
+    private static let signatureBytes = 64
+
+    private struct ReleaseManifest: Decodable {
+        let version: String
+        let macos_build: UInt32?
+        let released_at: String?
+        let url: String
+        let releases_url: String?
+        let notes_fr: [String]?
+        let notes_en: [String]?
+    }
+
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    private static func parseVersion(_ value: String) -> [UInt32]? {
+        var trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") { trimmed.removeFirst() }
+        guard !trimmed.isEmpty, trimmed.count <= 32 else { return nil }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt32($0) }
+        guard !parts.isEmpty, parts.count <= 4, parts.count == trimmed.split(separator: ".", omittingEmptySubsequences: false).count else { return nil }
+        return parts
+    }
+
+    static func versionIsNewer(current: String, candidate: String) -> Bool {
+        guard var a = parseVersion(current), var b = parseVersion(candidate) else { return false }
+        let n = max(a.count, b.count)
+        while a.count < n { a.append(0) }
+        while b.count < n { b.append(0) }
+        for i in 0..<n {
+            if b[i] != a[i] { return b[i] > a[i] }
+        }
+        return false
+    }
+
+    private static func safeSiteURL(_ value: String) -> Bool {
+        value == "https://dns.korben.info/" || (
+            value.hasPrefix("https://dns.korben.info/") &&
+            value.count <= 200 &&
+            !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0) })
+        )
+    }
+
+    private static func fetchBounded(_ url: URL, maxBytes: Int) async throws -> Data {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 10
+        config.waitsForConnectivity = false
+        config.httpAdditionalHeaders = ["User-Agent": "KORBEN-DNS"]
+        let delegate = NoRedirectDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(from: url)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw NSError(domain: "KORBENDNS", code: 1, userInfo: [NSLocalizedDescriptionKey: "UPDATE_UNAVAILABLE"])
+        }
+        guard !data.isEmpty, data.count <= maxBytes else {
+            throw NSError(domain: "KORBENDNS", code: 2, userInfo: [NSLocalizedDescriptionKey: "UPDATE_INVALID"])
+        }
+        return data
+    }
+
+    static func verify(manifestData: Data, signatureData: Data, currentVersion: String) throws -> UpdateCheckResult {
+        guard signatureData.count == signatureBytes,
+              let rawKey = Data(base64Encoded: pinnedPublicKeyBase64),
+              let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: rawKey),
+              pubKey.isValidSignature(signatureData, for: manifestData) else {
+            throw NSError(domain: "KORBENDNS", code: 3, userInfo: [NSLocalizedDescriptionKey: "UPDATE_SIGNATURE"])
+        }
+        let manifest = try JSONDecoder().decode(ReleaseManifest.self, from: manifestData)
+        guard parseVersion(manifest.version) != nil, safeSiteURL(manifest.url) else {
+            throw NSError(domain: "KORBENDNS", code: 4, userInfo: [NSLocalizedDescriptionKey: "UPDATE_INVALID"])
+        }
+        let releasesURL: String
+        if let candidate = manifest.releases_url, !candidate.isEmpty {
+            guard safeSiteURL(candidate) else {
+                throw NSError(domain: "KORBENDNS", code: 5, userInfo: [NSLocalizedDescriptionKey: "UPDATE_INVALID"])
+            }
+            releasesURL = candidate
+        } else {
+            releasesURL = "https://dns.korben.info/versions/"
+        }
+        return UpdateCheckResult(
+            current_version: currentVersion,
+            latest_version: manifest.version.trimmingCharacters(in: .whitespacesAndNewlines),
+            available: versionIsNewer(current: currentVersion, candidate: manifest.version),
+            released_at: manifest.released_at ?? "",
+            url: manifest.url,
+            releases_url: releasesURL,
+            notes_fr: Array((manifest.notes_fr ?? []).prefix(8)),
+            notes_en: Array((manifest.notes_en ?? []).prefix(8)),
+            checked_at: UInt64(Date().timeIntervalSince1970)
+        )
+    }
+
+    static func check(currentVersion: String = Bridge.version) async throws -> UpdateCheckResult {
+        async let manifestData = fetchBounded(manifestURL, maxBytes: maxManifestBytes)
+        async let signatureData = fetchBounded(signatureURL, maxBytes: signatureBytes)
+        return try verify(manifestData: await manifestData, signatureData: await signatureData, currentVersion: currentVersion)
+    }
 }
 struct ServiceInfo: Decodable { let installed: Bool; let owner_matches: Bool?; let status: ResolverStatus?; let version: String?; var build: String? = nil }
 struct DNSRoute: Decodable {
@@ -1591,8 +1707,7 @@ enum ResolutionKind: Equatable {
         if !silent { updateError = nil }
         Task {
             do {
-                let data = try await Task.detached { try Bridge.execute(["check-updates"]) }.value
-                updateInfo = try JSONDecoder().decode(UpdateCheckResult.self, from: data)
+                updateInfo = try await SignedUpdateChecker.check()
                 updateError = nil
             } catch {
                 if !silent { updateError = L("Impossible de vérifier les mises à jour pour le moment.") }
@@ -1884,7 +1999,7 @@ struct Popover: View {
 @MainActor final class LaunchDelegate: NSObject, NSApplicationDelegate {
     static weak var applicationModel: Model?
     static var isDiagnostic: Bool {
-        CommandLine.arguments.contains(where: { ["--localization-check", "--appearance-check", "--startup-receipt", "--settings-check"].contains($0) })
+        CommandLine.arguments.contains(where: { ["--localization-check", "--appearance-check", "--startup-receipt", "--settings-check", "--update-check"].contains($0) })
     }
     private var terminationPending = false
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -1928,6 +2043,38 @@ struct Popover: View {
         if let index = args.firstIndex(of: "--settings-check"), args.indices.contains(index + 1) {
             let url = URL(fileURLWithPath: args[index + 1])
             Task { @MainActor in await checkSettings(at: url) }
+        }
+        if let index = args.firstIndex(of: "--update-check"), args.indices.contains(index + 1) {
+            let url = URL(fileURLWithPath: args[index + 1])
+            Task {
+                defer { DispatchQueue.main.async { NSApp.terminate(nil) } }
+                do {
+                    let result = try await SignedUpdateChecker.check()
+                    // Also assert fail-closed tampering rejection in CryptoKit.
+                    let tamperedRejected: Bool
+                    do {
+                        _ = try SignedUpdateChecker.verify(manifestData: Data("{\"version\":\"9.9.9\",\"url\":\"https://dns.korben.info/\"}".utf8), signatureData: Data(repeating: 0, count: 64), currentVersion: Bridge.version)
+                        tamperedRejected = false
+                    } catch {
+                        tamperedRejected = true
+                    }
+                    let payload: [String: Any] = [
+                        "ok": true,
+                        "current_version": result.current_version,
+                        "latest_version": result.latest_version,
+                        "available": result.available,
+                        "released_at": result.released_at,
+                        "tampered_rejected": tamperedRejected
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+                    try data.write(to: url, options: .atomic)
+                } catch {
+                    let payload: [String: Any] = ["ok": false, "error": error.localizedDescription]
+                    if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
+                        try? data.write(to: url, options: .atomic)
+                    }
+                }
+            }
         }
         guard let index = args.firstIndex(of: "--launch-check"), args.indices.contains(index + 1) else { return }
         let receipt: [String: Any] = [
